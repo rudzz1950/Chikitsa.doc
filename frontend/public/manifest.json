@@ -1,0 +1,19 @@
+{
+  "name": "MedAI Contextual Memory",
+  "short_name": "MedAI",
+  "description": "Patient-owned FHIR R4 longitudinal medical memory, prescription camera capture, ABDM import, and cited clinical assistant.",
+  "start_url": "/dashboard",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0d9488",
+  "orientation": "portrait-primary",
+  "categories": ["medical", "health", "productivity"],
+  "share_target": {
+    "action": "/uploads",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text"
+    }
+  }
+}
