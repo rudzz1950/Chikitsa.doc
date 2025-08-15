@@ -1,0 +1,58 @@
+# P16-01 & A08: Production Multi-Stage Dockerfile for FastAPI Backend, Outbox Relay & Celery Workers
+FROM python:3.10-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy
+
+RUN pip install --no-cache-dir uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+COPY backend ./backend
+
+# A08: Include all AI bridge extras required by backend/ai_bridge.py in the frozen runtime image
+RUN uv sync --frozen --no-dev \
+    --extra u2-extraction \
+    --extra u4-rag \
+    --extra u5-memory \
+    --extra u6-agent
+
+FROM python:3.10-slim AS runtime
+
+# A08: Install ClamAV (clamscan) required by backend/documents.py quarantine + OpenCV/OCR shared libs
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clamav \
+    clamav-freshclam \
+    libgl1 \
+    libglib2.0-0 \
+    && freshclam || true \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --uid 10001 medai \
+    && mkdir -p /var/lib/clamav /var/log/clamav \
+    && chown -R medai:medai /var/lib/clamav /var/log/clamav
+
+WORKDIR /app
+
+COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /app/src /app/src
+COPY --from=builder /app/backend /app/backend
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1
+
+# Verify scanner binary and all enabled backend + AI bridge routers import cleanly at image build time
+RUN clamscan --version \
+    && APP_ENV=build python -c "import backend.main, backend.ai_bridge, backend.worker, backend.documents, backend.extract; print('routers_ok')"
+
+ENV APP_ENV=production
+
+USER medai
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=12s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=10)"
+
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

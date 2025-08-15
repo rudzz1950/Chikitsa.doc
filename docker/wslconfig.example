@@ -1,0 +1,9 @@
+# Copy to %USERPROFILE%\.wslconfig and restart WSL (`wsl --shutdown`) before starting Docker Desktop.
+# Keeps WSL2 Docker containers within 4.5 GB RAM on a 16 GB Windows laptop so host Python + Ollama
+# have comfortable memory headroom.
+
+[wsl2]
+memory=4608MB
+processors=3
+swap=2GB
+autoMemoryReclaim=gradual

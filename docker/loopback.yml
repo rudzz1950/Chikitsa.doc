@@ -1,0 +1,38 @@
+# Isolated WSL development engine with bridge networking disabled.
+services:
+  postgres:
+    network_mode: host
+    ports: !reset []
+    command: ["postgres","-c","listen_addresses=127.0.0.1","-p","15432"]
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -p 15432 -U medai -d medai"]
+  redis:
+    network_mode: host
+    ports: !reset []
+    command: ["redis-server","--bind","127.0.0.1","--port","16380","--appendonly","yes","--maxmemory-policy","noeviction"]
+    healthcheck:
+      test: ["CMD","redis-cli","-p","16380","ping"]
+  minio:
+    image: bitnamilegacy/minio:2025.7.23
+    network_mode: host
+    ports: !reset []
+    entrypoint: ["/opt/bitnami/minio/bin/minio"]
+    command: ["server","/bitnami/minio/data","--address","127.0.0.1:19000","--console-address","127.0.0.1:19001"]
+    volumes: !override
+      - localvault:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD-SHELL","curl -fsS http://127.0.0.1:19000/minio/health/live"]
+  hapi-fhir:
+    network_mode: host
+    ports: !reset []
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx1100m -Djava.net.preferIPv4Stack=true"
+      server.address: 127.0.0.1
+      server.port: 18080
+      spring.datasource.url: "jdbc:postgresql://127.0.0.1:15432/hapi_fhir"
+    # The HAPI image has no shell. Probe the metadata endpoint from outside.
+    healthcheck: !override
+      disable: true
+volumes:
+  localvault:
+

@@ -1,0 +1,27 @@
+# P16-02: Production Multi-Stage Dockerfile for Next.js Patient & Doctor Frontend
+FROM node:22-alpine AS deps
+WORKDIR /app
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+
+FROM node:22-alpine AS builder
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY frontend ./
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+
+FROM node:22-alpine AS runtime
+WORKDIR /app
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1
+
+RUN addgroup -S medai && adduser -S medai -G medai
+COPY --from=builder --chown=medai:medai /app/.next ./.next
+COPY --from=builder --chown=medai:medai /app/node_modules ./node_modules
+COPY --from=builder --chown=medai:medai /app/package.json ./package.json
+
+USER medai
+EXPOSE 3000
+
+CMD ["npm", "run", "start"]
