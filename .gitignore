@@ -1,0 +1,38 @@
+# Python / uv
+.venv/
+.venv-fhir/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Environment, credentials & local runtime state
+.env
+.env.*
+!.env.example
+!docker/.env.example
+!deploy/.env.prod.example
+docker/.env
+deploy/.env.prod
+.local/
+*.db*
+
+# Datasets & generated fixtures (never commit datasets)
+data/
+
+# Markdown docs — keep ONLY root README.md tracked
+*.md
+!/README.md
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/.next/
+frontend/test-results/
+frontend/playwright-report/
+*.tsbuildinfo
+
+# OS & logs
+*.log
+.DS_Store
+Thumbs.db
