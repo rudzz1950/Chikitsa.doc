@@ -1,0 +1,33 @@
+# P16-03: Production Dockerfile for AI Services (RAG, Memory, Medicine Intelligence & Clinical Agent)
+FROM python:3.10-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy
+
+RUN pip install --no-cache-dir uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+
+RUN uv sync --frozen --extra u2-extraction --extra u4-rag --extra u5-memory --extra u6-agent
+
+FROM python:3.10-slim AS runtime
+
+RUN useradd --create-home --uid 10002 medai-ai
+WORKDIR /app
+
+COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /app/src /app/src
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1
+
+USER medai-ai
+EXPOSE 8010
+
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/health', timeout=3)"
+
+CMD ["uvicorn", "medai.api.app:app", "--host", "0.0.0.0", "--port", "8010", "--no-access-log"]

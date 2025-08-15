@@ -1,0 +1,260 @@
+# P16-04, P16-06, P16-08 & A07/A08: Production Docker Compose with Isolated Private Networks,
+# Separate Least-Privilege DB Roles (medai_api vs medai_ingest), Outbox Relay, Celery Worker & Shared MinIO Vault.
+
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge_net
+    depends_on:
+      - frontend
+      - api
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: https://${APP_DOMAIN:-medai.local}/api
+      NEXT_PUBLIC_SYNTHETIC_DEMO: "false"
+    networks:
+      - edge_net
+      - internal_net
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      MEDAI_API_URL: ${MEDAI_API_URL}
+      MEDAI_ISSUER_PUBLIC_KEYS: ${MEDAI_ISSUER_PUBLIC_KEYS:-}
+      MEDAI_REDIS: ${MEDAI_REDIS}
+      MEDAI_MINIO: ${MEDAI_MINIO}
+      MEDAI_MINIO_USER: ${MEDAI_MINIO_USER}
+      MEDAI_MINIO_SECRET: ${MEDAI_MINIO_SECRET}
+      MEDAI_MINIO_TLS: ${MEDAI_MINIO_TLS:-true}
+      MEDAI_VAULT_ENCRYPTION_KEY: ${MEDAI_VAULT_ENCRYPTION_KEY}
+    volumes:
+      - ${CLAMAV_DB_DIR:?Managed signature directory required}:/var/lib/clamav:ro
+    networks:
+      - edge_net
+      - internal_net
+      - data_net
+    depends_on:
+      migrations:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  # A07: Independent outbox relay publishing opaque job IDs from PostgreSQL clinical.outbox to Redis
+  outbox-relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    command: ["python", "-m", "backend.worker"]
+    environment:
+      APP_ENV: production
+      MEDAI_WORKER_URL: ${MEDAI_WORKER_URL}
+      MEDAI_REDIS: ${MEDAI_REDIS}
+      MEDAI_MINIO: ${MEDAI_MINIO}
+      MEDAI_MINIO_USER: ${MEDAI_MINIO_USER}
+      MEDAI_MINIO_SECRET: ${MEDAI_MINIO_SECRET}
+      MEDAI_MINIO_TLS: ${MEDAI_MINIO_TLS:-true}
+      MEDAI_VAULT_ENCRYPTION_KEY: ${MEDAI_VAULT_ENCRYPTION_KEY}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; assert time.time()-os.stat('/tmp/medai-relay-heartbeat').st_mtime < 30"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - internal_net
+      - data_net
+    depends_on:
+      migrations:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  # A07 & A08: Celery extraction/indexing worker on restricted medai_ingest role with Celery heartbeat probe
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    command: ["celery", "-A", "backend.worker", "worker", "-Q", "medai-ingest", "--loglevel=WARNING", "--concurrency=2"]
+    environment:
+      APP_ENV: production
+      MEDAI_WORKER_URL: ${MEDAI_WORKER_URL}
+      MEDAI_REDIS: ${MEDAI_REDIS}
+      MEDAI_MINIO: ${MEDAI_MINIO}
+      MEDAI_MINIO_USER: ${MEDAI_MINIO_USER}
+      MEDAI_MINIO_SECRET: ${MEDAI_MINIO_SECRET}
+      MEDAI_MINIO_TLS: ${MEDAI_MINIO_TLS:-true}
+      MEDAI_VAULT_ENCRYPTION_KEY: ${MEDAI_VAULT_ENCRYPTION_KEY}
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A backend.worker inspect ping -d celery@$$HOSTNAME --timeout=5"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - internal_net
+      - data_net
+    depends_on:
+      migrations:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  migrations:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    command: ["python", "-m", "backend.bootstrap"]
+    healthcheck:
+      disable: true
+    networks: [data_net]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-medai}
+      MEDAI_API_URL: ${MEDAI_API_URL}
+      MEDAI_WORKER_URL: ${MEDAI_WORKER_URL}
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-medai}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+      - ./postgres-base.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - data_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB:-medai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  hapi-fhir:
+    image: hapiproject/hapi:v7.6.0
+    restart: unless-stopped
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xms512m -Xmx1536m -XX:+UseG1GC"
+      spring.datasource.url: "jdbc:postgresql://postgres:5432/hapi_fhir"
+      spring.datasource.username: ${POSTGRES_USER}
+      spring.datasource.password: ${POSTGRES_PASSWORD}
+      hapi.fhir.fhir_version: R4
+    networks:
+      - data_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    volumes:
+      - redisdata_prod:/data
+    networks:
+      - data_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Separate MinIO administrator required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Separate MinIO administrator required}
+    volumes:
+      - miniodata_prod:/data
+      - ${MINIO_CERT_DIR:?TLS certificate directory required}:/root/.minio/certs:ro
+    networks:
+      - data_net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "https://minio:9000/minio/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Private self-hosted LLM inference (Ollama container on internal GPU/CPU host)
+  ollama:
+    image: ollama/ollama:0.5.7
+    restart: unless-stopped
+    environment:
+      OLLAMA_KV_CACHE_TYPE: q8_0
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: "5m"
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - data_net
+
+  # P16-08: Self-hosted private Langfuse observability (redacted traces only; zero PHI)
+  langfuse:
+    image: langfuse/langfuse:2
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/medai"
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+      SALT: ${LANGFUSE_SALT}
+      TELEMETRY_ENABLED: "false"
+    networks:
+      - internal_net
+      - data_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+networks:
+  edge_net:
+    driver: bridge
+  internal_net:
+    driver: bridge
+    internal: true
+  data_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:
+  pgdata_prod:
+  redisdata_prod:
+  miniodata_prod:
+  ollama_models:

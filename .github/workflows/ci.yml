@@ -1,0 +1,113 @@
+# P16-05 & A11: CI/CD Automated Tests, Ephemeral PostgreSQL RLS Workflows, AI Eval Gates & Frontend Build
+name: MedAI CI & Release Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-unit-and-eval-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Install Python & dependencies
+        run: uv sync --frozen --all-extras
+      - name: Ruff lint check
+        run: uv run ruff check src backend/ai_bridge.py backend/extract.py backend/worker.py backend/main.py backend/runtime.py tests/unit tests/integration tests/evals deploy/scripts scripts
+      - name: Generate Indian & Golden fixtures
+        run: |
+          uv run medai-u1 generate-indian
+          uv run medai-u1 generate-golden
+      - name: Run unit, safety, audit, isolation & Phase 15 release-gate acceptance tests
+        run: uv run pytest -v tests/unit tests/evals tests/integration/test_unified_pipeline.py tests/test_profiles.py
+
+  postgres-rls-and-bridge-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: medai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d medai_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_MEDAI_ADMIN_URL: postgresql+psycopg://postgres:ci_postgres_password@127.0.0.1:5432/medai_test
+      TEST_MEDAI_API_URL: postgresql+psycopg://medai_api:ci_api_password@127.0.0.1:5432/medai_test
+      TEST_MEDAI_WORKER_URL: postgresql+psycopg://medai_ingest:ci_worker_password@127.0.0.1:5432/medai_test
+      MEDAI_REDIS: redis://127.0.0.1:6379/4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Install ClamAV & Python dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo freshclam || true
+          uv sync --frozen --all-extras
+      - name: Generate Indian fixtures for extraction & workflow tests
+        run: uv run medai-u1 generate-indian
+      - name: Bootstrap restricted Postgres roles, revoke public CREATE & apply migrations 001..014
+        run: |
+          uv run python -c "
+          import os, psycopg
+          from backend.db import database, migrate
+          with psycopg.connect('postgresql://postgres:ci_postgres_password@127.0.0.1:5432/medai_test', autocommit=True) as c:
+              c.execute('REVOKE CREATE ON SCHEMA public FROM PUBLIC')
+              c.execute(\"DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='medai_api') THEN CREATE ROLE medai_api LOGIN PASSWORD 'ci_api_password'; END IF; END \$\$;\")
+              c.execute(\"DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='medai_ingest') THEN CREATE ROLE medai_ingest LOGIN PASSWORD 'ci_worker_password'; END IF; END \$\$;\")
+          with database(os.environ['TEST_MEDAI_ADMIN_URL']).begin() as conn:
+              migrate(conn)
+          "
+      - name: Run PostgreSQL RLS, identity, authority, workflows & live AI bridge tests
+        run: |
+          uv run pytest -v \
+            tests/test_identity.py \
+            tests/test_authority.py \
+            tests/test_workflows.py \
+            tests/integration/test_live_postgres_ai_bridge.py
+
+  frontend-build-and-smoke:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      NEXT_PUBLIC_SYNTHETIC_DEMO: "false"
+      NEXT_PUBLIC_API_URL: http://127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+      - name: Typecheck and strict production Next.js build (DEMO=false)
+        run: npm run build
+      - name: Verify live Next.js server serves login & blocks unauthenticated sample leakage
+        run: |
+          npx next start -p 3000 &
+          SERVER_PID=$!
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:3000/login > /tmp/login.html; then break; fi
+            sleep 1
+          done
+          grep -q "MedAI Contextual Memory" /tmp/login.html
+          ! grep -q "Aarav Mehta" /tmp/login.html
+          kill $SERVER_PID || true

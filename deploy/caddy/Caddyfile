@@ -1,0 +1,36 @@
+# P16-06: Caddy HTTPS Reverse Proxy with Strict Security Headers & Zero-PHI Logging
+{$APP_DOMAIN:medai.local} {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        -Server
+    }
+
+    # Redact sensitive headers and query strings from reverse-proxy access logs
+    log {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request>headers>Authorization delete
+                request>headers>Cookie delete
+                request>uri query {
+                    replace_all REDACTED
+                }
+            }
+        }
+    }
+
+    handle_path /api/* {
+        reverse_proxy api:8000
+    }
+
+    handle {
+        reverse_proxy frontend:3000
+    }
+}
