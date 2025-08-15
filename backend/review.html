@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review document · MedAI</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:26px;background:#f4f6f8;color:#132b36;font:15px/1.5 system-ui;max-width:1650px}
+header,form,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}h1{font-size:26px;letter-spacing:-.8px}header span{color:#825700;background:#fff0c9;padding:5px 10px;border-radius:6px}
+form,article{background:white;padding:18px;border-radius:12px;border:1px solid #d7dfe4}label{display:block;font-weight:600;font-size:13px;flex:1}
+input,button,select,textarea{font:inherit;padding:10px;border-radius:7px;border:1px solid #b6c2ca;max-width:100%}input,textarea{width:100%;display:block}
+button{background:#09625f;color:white;border:0;font-weight:600;cursor:pointer}button:disabled{opacity:.45;cursor:default}
+main{display:grid;grid-template-columns:1fr 1fr;gap:22px;align-items:start}article{margin-bottom:12px;overflow-wrap:anywhere}aside{position:sticky;top:10px}
+iframe,img{border:1px solid #d7dfe4;background:white;width:100%;height:78vh;object-fit:contain}
+small{color:#496679}pre{white-space:pre-wrap}#status{min-height:1.6em}textarea{resize:vertical}
+@media(max-width:800px){main{display:block}aside{position:static}iframe,img{height:42vh}}
+</style>
+<header><h1>Document review</h1><span>Synthetic records only</span></header>
+<form id="load"><label>Session token<input type="password" id="token" autocomplete="off" required></label>
+<label>Job ID<input required id="job" pattern="[a-fA-F0-9-]{36}"></label><button>Open document</button></form>
+<p id="status" role="status">Open a processed job. Check each candidate against the original before saving.</p>
+<main><aside id="source"></aside><section><div id="cards"></div><button id="save" hidden>Save decisions</button></section></main>
+<script>
+const $=s=>document.getElementById(s);
+let path,headers,version,items=[],blob;
+const el=(tag,txt)=>{let node=document.createElement(tag);node.textContent=txt;return node};
+async function get(url,opts={}){
+ const r=await fetch(url,{...opts,headers:{...headers,...opts.headers},cache:'no-store'});
+ if(!r.ok)throw Error('Request failed ('+r.status+'). Check authorization and reopen the latest revision.');
+ return r;
+}
+$('load').onsubmit=async e=>{
+ e.preventDefault();$('save').hidden=true;$('source').replaceChildren();$('cards').replaceChildren();
+ $('load').querySelector('button').disabled=true;
+ if(blob)URL.revokeObjectURL(blob);
+ try{
+ path='/v1/jobs/'+$('job').value;headers={Authorization:'Bearer '+$('token').value};
+ const job=await (await get(path)).json();
+ $('status').textContent='Patient '+job.patient_id+' · '+job.state+' · Revision '+job.revision;
+ if(job.state!=='review')return;
+ version=job.revision;
+ const original=await (await get(path+'/original')).blob();
+ if(job.media==='application/json')$('source').append(el('pre',await original.text()));
+ else{const view=el(job.media==='application/pdf'?'iframe':'img','');blob=URL.createObjectURL(original);view.src=blob;view.title='Original document';$('source').append(view)}
+ items=job.candidates.map((c,index)=>{
+ const box=el('article','');box.append(el('small','Page '+c.page+' · '+c.kind),el('p',c.raw_text),el('pre',JSON.stringify(c.fields,null,2)));
+ if(c.missing.length)box.append(el('p','Missing: '+c.missing.join(', ')));
+ const sel=el('select','');sel.setAttribute('aria-label','Decision '+(index+1));
+ sel.add(new Option('Choose decision',''));sel.add(new Option('Reject','reject'));
+ if(['Observation','MedicationRequest'].includes(c.kind)){sel.add(new Option('Accept','accept'));sel.add(new Option('Correct and accept','correct'))}
+ const date=el('input','');date.type='date';date.value=(c.fields.date||'').slice(0,10);date.setAttribute('aria-label','Clinical date');date.hidden=true;date.style.display='none';
+ const edit=el('textarea','');edit.placeholder='Enter the full corrected record';edit.style.display='none';
+ sel.onchange=()=>{date.hidden=false;date.style.display=['accept','correct'].includes(sel.value)?'block':'none';edit.style.display=sel.value==='correct'?'block':'none'};
+ box.append(sel,date,edit);$('cards').append(box);
+ return ()=>{let accept=sel.value!=='reject';if(!sel.value||(accept&&!date.value)||(sel.value==='correct'&&!edit.value.trim()))throw Error('Choose each decision, confirm accepted dates and complete corrections.');
+ return {index,accept,day:accept?date.value:null,corrected_text:sel.value==='correct'?edit.value:null}}
+ });
+ $('save').hidden=false;
+ }catch(err){$('status').textContent=err.message}finally{$('load').querySelector('button').disabled=false}
+};
+$('save').onclick=async()=>{
+ try{$('save').disabled=true;
+ const decisions=items.map(f=>f());
+ const result=await (await get(path+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:version,decisions})})).json();
+ $('status').textContent='Review saved. Accepted records: '+result.accepted.length;$('save').hidden=true;
+ }catch(err){$('status').textContent=err.message}finally{$('save').disabled=false;window.scrollTo(0,0)}
+};
+</script></html>
