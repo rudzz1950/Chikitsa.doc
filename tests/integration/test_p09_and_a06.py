@@ -19,7 +19,7 @@ from backend.worker import run_pending_memory_reindexes
 
 ADMIN = os.getenv("TEST_MEDAI_ADMIN_URL")
 API = os.getenv("TEST_MEDAI_API_URL")
-WORKER = os.getenv("MEDAI_WORKER_URL") or ADMIN
+WORKER = os.getenv("TEST_MEDAI_WORKER_URL") or os.getenv("MEDAI_WORKER_URL") or ADMIN
 
 pytestmark = pytest.mark.skipif(
     not (ADMIN and API),

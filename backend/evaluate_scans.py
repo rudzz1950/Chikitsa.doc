@@ -124,7 +124,6 @@ def _eval_multilingual_hindi_english() -> list[dict]:
     font_candidates = [
         r"C:\Windows\Fonts\Nirmala.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
     font_name = None
     for fpath in font_candidates:
