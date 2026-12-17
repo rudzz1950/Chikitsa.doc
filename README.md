@@ -6,7 +6,7 @@
 [![Next.js 15](https://img.shields.io/badge/Next.js-15-black.svg)](frontend/package.json)
 [![PostgreSQL 16 + pgvector](https://img.shields.io/badge/PostgreSQL-16_%2B_pgvector-336791.svg)](backend/migrations)
 
-**Longitudinal patient memory, FHIR R4/ABDM ingestion, Hybrid Medical RAG and clinical AI with FastAPI, PostgreSQL/pgvector, LangGraph and Next.js.**
+**Structured medical memory, clinical document extraction, drug safety analysis and evidence-backed AI synthesis with Python, PostgreSQL and LangGraph.**
 
 Chikitsa.doc is designed for real-world Indian healthcare fragmentation — scanned prescriptions, multilingual lab PDFs, multi-member households sharing a single phone number, multi-ingredient Indian brand/FDC medicines, unconfirmed pharmacy receipts, wearable traces with missing gaps, and strict row-level privacy isolation (`FORCE RLS`).
 
