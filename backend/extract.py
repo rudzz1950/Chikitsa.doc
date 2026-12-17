@@ -103,15 +103,17 @@ def matches_patient(resource, patient_id):
 
 
 def validate_observation(data, patient_id):
+    from .fhir_validator import validate_fhir_resource
+
     obj = json.loads(data)
-    if (
-        not isinstance(obj, dict)
-        or obj.get("resourceType") != "Observation"
-        or not matches_patient(obj, patient_id)
-        or not isinstance(obj.get("code", {}), dict)
-        or not isinstance(obj.get("valueQuantity", {}), dict)
-    ):
-        raise ValueError("Invalid structured observation or patient mismatch")
+    errors = validate_fhir_resource(
+        obj,
+        expected_patient_id=patient_id,
+        allowed_types={"Observation"},
+        require_id=False,
+    )
+    if errors:
+        raise ValueError("Invalid structured observation or patient mismatch: " + "; ".join(errors[:2]))
 
 
 def extract(data, media, *, patient_id=None):
@@ -144,10 +146,30 @@ def extract(data, media, *, patient_id=None):
     rows = list(lines(data, media))
     result = []
     full = " ".join(r[2] for r in rows)
+    devanagari_digits = str.maketrans("०१२३४५६७८९", "0123456789")
+    hindi_terms = [
+        (re.compile(r"हीमोग्लोबिन"), "Hemoglobin"),
+        (re.compile(r"रक्त\s*शर्करा|ग्लूकोज"), "Glucose"),
+        (re.compile(r"क्रिएटिनिन"), "Creatinine"),
+        (re.compile(r"गोली\.?\s*"), "Tab. "),
+        (re.compile(r"कैप्सूल\.?\s*"), "Cap. "),
+        (re.compile(r"सिरप\.?\s*"), "Syp. "),
+    ]
+
+    def _normalize_line(raw_line: str) -> tuple[str, bool]:
+        has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in raw_line)
+        norm = raw_line.translate(devanagari_digits)
+        for pat, repl in hindi_terms:
+            norm = pat.sub(repl, norm)
+        return norm, has_devanagari
+
     page_dates = {}
     for page, _, line, _ in rows:
+        norm_line, _ = _normalize_line(line)
         for stamp in re.findall(
-            r"(?:Visit Date|Collected)\s*:\s*(\d{2}-\d{2}-\d{4})", line, re.IGNORECASE
+            r"(?:Visit Date|Collected|दिनांक|तारीख)\s*:\s*(\d{2}-\d{2}-\d{4})",
+            norm_line,
+            re.IGNORECASE,
         ):
             try:
                 parsed = datetime.strptime(stamp, "%d-%m-%Y").date().isoformat()
@@ -156,40 +178,50 @@ def extract(data, media, *, patient_id=None):
             page_dates.setdefault(page, set()).add(parsed)
     current_page = None
     in_notes = False
+    in_rx_or_lab_table = False
     for page, box, line, conf in rows:
         if current_page != page:
             current_page = page
             in_notes = False
+            in_rx_or_lab_table = False
+        norm_line, is_multilingual = _normalize_line(line)
         stamps = page_dates.get(page, set())
         event = next(iter(stamps)) if len(stamps) == 1 else None
-        if re.search("impression|clinical notes", line, re.IGNORECASE):
+        if re.search(r"impression|clinical notes|advice\s*&\s*follow-?up|^sd/-", norm_line, re.IGNORECASE):
             in_notes = True
-        if re.match("Rx:|Test Name", line, re.IGNORECASE):
+            in_rx_or_lab_table = False
+        if re.match(r"^(?:Rx:|Test Name|जांच\s*नाम)", norm_line, re.IGNORECASE):
             in_notes = False
+            in_rx_or_lab_table = True
+            continue
         if in_notes:
             continue
-        rx = re.search(r"\b(Tab|Cap|Syp)\.\s*(.+)", line, re.IGNORECASE)
+        rx = re.search(r"\b(Tab|Cap|Syp)\.\s*(.+)", norm_line, re.IGNORECASE)
         lab = re.match(
             r"^(.+?)\s+([0-9]+(?:\.\d+)?)\s+"
             r"(%|mg/dL|g/dL|mL/min/1\.73m2|mmol/L|U/L|IU/L|mEq/L|ng/mL|pg/mL|uIU/mL|mIU/L|ug/dL|umol/L|cells/uL|mmHg|/min)"
             r"(?:\s+(.*))?$",
-            line,
+            norm_line,
             re.IGNORECASE,
         )
         compact = False
         if not lab and not rx:
-            # OCR can collapse all spaces. Keep this interpretation explicitly uncertain.
+            # OCR can collapse spaces. Recover camel-case boundaries while keeping explicit uncertainty.
             lab = re.fullmatch(
                 r"([A-Za-z][A-Za-z .-]*[A-Za-z])([0-9]+(?:\.[0-9]+)?)"
-                r"(mg/dL|g/dL|mmol/L|U/L|mEq/L|ng/mL|pg/mL|mmHg)()",
-                line.strip(),
+                r"(mg/dL|g/dL|mmol/L|U/L|IU/L|mEq/L|ng/mL|pg/mL|mmHg)()",
+                norm_line.strip(),
             )
             if lab:
                 compact = True
                 conf = min(conf, 0.65)
         if lab:
             kind = "Observation"
-            fields = {"name": lab[1], "value": float(lab[2]), "unit": lab[3], "reference": lab[4]}
+            lab_name = lab[1].strip()
+            if compact:
+                lab_name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", lab_name)
+                lab_name = re.sub(r"\s{2,}", " ", lab_name).strip()
+            fields = {"name": lab_name, "value": float(lab[2]), "unit": lab[3], "reference": lab[4]}
         elif rx:
             kind = "MedicationRequest"
             body = rx[2]
@@ -209,8 +241,50 @@ def extract(data, media, *, patient_id=None):
                 "duration_days": int(duration[1]) if duration else None,
             }
         else:
+            # Preserve unrecognized / illegible rows inside clinical sections (A18 partial documents)
+            stripped = norm_line.strip()
+            looks_missed_clinical = (
+                bool(stripped)
+                and not re.match(
+                    r"^(?:Patient|Consultant|Visit Date|Collected|Vitals|Diagnosis|Reg No|UID|Page\b|Hospital|Clinic)",
+                    stripped,
+                    re.IGNORECASE,
+                )
+                and (
+                    "?" in stripped
+                    or re.search(r"\b(?:illegible|unclear)\b", stripped, re.IGNORECASE)
+                    or (
+                        in_rx_or_lab_table
+                        and bool(
+                            re.search(
+                                r"^\d+\.|mg\b|mcg\b|ml\b|g/dL|mg/dL|mmol/L|TDS|BD|OD|SOS",
+                                stripped,
+                                re.IGNORECASE,
+                            )
+                        )
+                    )
+                )
+            )
+            if looks_missed_clinical:
+                result.append(
+                    Candidate(
+                        kind="Unclassified",
+                        raw_text=line,
+                        page=page,
+                        bbox=box,
+                        confidence=min(conf, 0.45),
+                        fields={"text": line, "date": event},
+                        missing=["structured interpretation", "unrecognized clinical row"],
+                    ).model_dump()
+                )
             continue
         fields["date"] = event
+        extra_missing: list[str] = []
+        if compact:
+            extra_missing.append("confirm test name and numeric boundary")
+        if is_multilingual:
+            conf = min(conf, 0.78)
+            extra_missing.append("verify multilingual extraction")
         result.append(
             Candidate(
                 kind=kind,
@@ -219,8 +293,7 @@ def extract(data, media, *, patient_id=None):
                 bbox=box,
                 confidence=conf,
                 fields=fields,
-                missing=[k for k, v in fields.items() if v is None]
-                + (["confirm test name and numeric boundary"] if compact else []),
+                missing=[k for k, v in fields.items() if v is None] + extra_missing,
             ).model_dump()
         )
     if not result:

@@ -11,7 +11,9 @@ from medai.p06_llm.gateway import (
     ContextBudgetExceededError,
     FixtureReplayGateway,
     InferenceRequest,
+    LlamaCppServerGateway,
     ModelTimeoutError,
+    ModelUnavailableError,
     OllamaModelGateway,
     redact_for_logs,
 )
@@ -98,3 +100,51 @@ def test_tokenizer_analysis_and_fixture_benchmark_detects_hallucinations(tmp_pat
     # Fault-injected gateway MUST be caught hallucinating on smudged Glycomet-GP strength
     assert noisy_res.hallucination_count >= 1
     assert noisy_res.abstention_accuracy < clean_res.abstention_accuracy
+
+
+def test_llamacpp_gateway_schema_validation_and_error_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    generate_all_indian_fixtures(tmp_path)
+    expected_json = (tmp_path / "pack_label_example_syrup.expected.json").read_text(encoding="utf-8")
+
+    # 1. Context budget guard
+    small_gw = LlamaCppServerGateway(model_id="test-gguf", num_ctx=512)
+    with pytest.raises(ContextBudgetExceededError):
+        small_gw.extract_structured(
+            InferenceRequest(doc_type="medicine_pack", document_text="word " * 800, max_tokens=200)
+        )
+
+    # 2. Successful OpenAI-compatible JSON-schema constrained response
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"content": expected_json}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 90},
+            }
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: _FakeResp())
+    gw = LlamaCppServerGateway(model_id="qwen2.5-0.5b-instruct-q4_k_m", num_ctx=4096)
+    res = gw.extract_structured(
+        InferenceRequest(doc_type="medicine_pack", document_text="Example Cough Syrup 100 mL")
+    )
+    assert res.metrics.provider == "llama_cpp"
+    assert res.metrics.schema_valid is True
+    assert res.metrics.prompt_tokens_est == 120
+
+    # 3. Connection failure maps cleanly to retryable ModelUnavailableError
+    def _raise_conn(*a, **kw):
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx, "post", _raise_conn)
+    with pytest.raises(ModelUnavailableError):
+        gw.extract_structured(
+            InferenceRequest(doc_type="medicine_pack", document_text="test", max_retries=0)
+        )

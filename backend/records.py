@@ -38,6 +38,18 @@ def check(c, pid):
     one(c, "SELECT id FROM clinical.patients WHERE id=:pid", pid=pid)
 
 
+def require_scope(c, pid, scope):
+    """Volatile live access & scope verification against committed revocations and expiry (A06)."""
+    allowed = query(
+        c,
+        "SELECT clinical.verify_active_access(:pid, :scope)",
+        pid=pid,
+        scope=scope,
+    ).scalar()
+    if not allowed:
+        raise HTTPException(403, f"Access revoked or missing scope: {scope}")
+
+
 def save(c, pid, source, kind, day, payload, evidence):
     args = {
         "pid": pid,
@@ -179,6 +191,7 @@ def install(api, auth):
     def create(pid: str, body: Fact, owner=auth):
         c = owner[0]
         check(c, pid)
+        require_scope(c, pid, "records:write")
         key = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
         return save(
             c, pid, "manual-" + key, body.kind, body.day, body.payload(), {"source": body.evidence}
@@ -205,6 +218,8 @@ def install(api, auth):
     @api.patch(prefix + "/records/observation")
     def correct_result(pid: str, source_id: str, revision: int, body: ResultCorrection, owner=auth):
         c = owner[0]
+        check(c, pid)
+        require_scope(c, pid, "records:write")
         row = one(
             c,
             """SELECT payload FROM clinical.records WHERE patient_id=:pid AND source_id=:s
@@ -239,6 +254,8 @@ def install(api, auth):
 
     @api.put(prefix + "/records")
     def correct(pid: str, source_id: str, revision: int, body: Fact, owner=auth):
+        check(owner[0], pid)
+        require_scope(owner[0], pid, "records:write")
         result = query(
             owner[0],
             """UPDATE clinical.records SET event_day=:day,payload=cast(:body as jsonb),
@@ -260,6 +277,8 @@ def install(api, auth):
 
     @api.delete(prefix + "/records")
     def remove(pid: str, source_id: str, revision: int, owner=auth):
+        check(owner[0], pid)
+        require_scope(owner[0], pid, "records:write")
         result = query(
             owner[0],
             """UPDATE clinical.records SET removed=true WHERE patient_id=:pid
@@ -276,6 +295,7 @@ def install(api, auth):
     def details(pid: str, body: Details, owner=auth):
         c = owner[0]
         check(c, pid)
+        require_scope(c, pid, "demographics:write")
         if body.birth_date > date.today():
             raise HTTPException(422, "Future birth date")
         query(

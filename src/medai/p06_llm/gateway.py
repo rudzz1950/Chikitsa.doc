@@ -185,6 +185,7 @@ class OllamaModelGateway:
                     "keep_alive": self.keep_alive,
                     "options": {
                         "temperature": request.temperature,
+                        "repeat_penalty": 1.15,
                         "num_ctx": self.num_ctx,
                         "num_predict": request.max_tokens,
                     },
@@ -237,6 +238,120 @@ class OllamaModelGateway:
             if attempt <= request.max_retries and last_error and last_error.retryable:
                 backoff = min(2.0 ** (attempt - 1) * 0.25, 2.0)
                 logger.warning("Gateway retry %d (%s) after %.2fs", attempt, last_error.code, backoff)
+                time.sleep(backoff)
+            else:
+                break
+
+        assert last_error is not None
+        raise last_error
+
+
+class LlamaCppServerGateway:
+    """Private local llama.cpp server gateway (`/v1/chat/completions` + JSON-schema grammar)."""
+
+    def __init__(
+        self,
+        model_id: str = "qwen2.5-0.5b-instruct-q4_k_m",
+        base_url: str = "http://127.0.0.1:18088",
+        num_ctx: int = 4096,
+    ) -> None:
+        self.model_id = model_id
+        self.base_url = base_url.rstrip("/")
+        self.num_ctx = num_ctx
+
+    def extract_structured(self, request: InferenceRequest) -> InferenceResponse:
+        tpl, messages = build_schema_constrained_messages(
+            doc_type=request.doc_type,
+            document_text=request.document_text,
+            version=request.prompt_version,
+        )
+        prompt_tokens_est = sum(_estimate_tokens(m["content"]) for m in messages)
+        if prompt_tokens_est + request.max_tokens > self.num_ctx:
+            raise ContextBudgetExceededError(
+                f"Estimated tokens ({prompt_tokens_est + request.max_tokens}) exceed num_ctx ({self.num_ctx})."
+            )
+
+        target_cls = SCHEMA_BY_DOC_TYPE[request.doc_type]
+        schema = tpl.output_json_schema()
+
+        start = time.perf_counter()
+        last_error: GatewayError | None = None
+
+        for attempt in range(1, request.max_retries + 2):
+            try:
+                payload = {
+                    "model": self.model_id,
+                    "messages": messages,
+                    "temperature": request.temperature,
+                    "repeat_penalty": 1.15,
+                    "max_tokens": request.max_tokens,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": target_cls.__name__,
+                            "strict": True,
+                            "schema": schema,
+                        },
+                    },
+                }
+                resp = httpx.post(
+                    f"{self.base_url}/v1/chat/completions",
+                    json=payload,
+                    timeout=request.timeout_seconds,
+                )
+                if resp.status_code >= 500 or resp.status_code == 404:
+                    raise ModelUnavailableError(
+                        f"llama.cpp returned HTTP {resp.status_code} for model {self.model_id}"
+                    )
+                resp.raise_for_status()
+                body = resp.json()
+                raw_content = (
+                    body.get("choices", [{}])[0].get("message", {}).get("content", "")
+                )
+                parsed_obj = target_cls.model_validate_json(_extract_json_block(raw_content))
+                latency_ms = (time.perf_counter() - start) * 1000.0
+                usage = body.get("usage") or {}
+                return InferenceResponse(
+                    parsed=parsed_obj.model_dump(mode="json"),
+                    metrics=InferenceMetrics(
+                        model_id=self.model_id,
+                        provider="llama_cpp",
+                        prompt_version=tpl.version,
+                        latency_ms=round(latency_ms, 2),
+                        prompt_tokens_est=int(usage.get("prompt_tokens", prompt_tokens_est)),
+                        completion_tokens_est=int(
+                            usage.get("completion_tokens", _estimate_tokens(raw_content))
+                        ),
+                        attempts=attempt,
+                        schema_valid=True,
+                    ),
+                )
+            except httpx.TimeoutException as exc:
+                last_error = ModelTimeoutError(
+                    f"llama.cpp request timed out after {request.timeout_seconds}s: {exc}"
+                )
+            except httpx.ConnectError as exc:
+                last_error = ModelUnavailableError(
+                    f"llama.cpp unreachable at {self.base_url}: {exc}"
+                )
+            except (ValidationError, json.JSONDecodeError) as exc:
+                err_text = str(exc)[:400]
+                last_error = SchemaValidationFailure(
+                    f"Model output failed {target_cls.__name__} schema validation",
+                    validation_errors=[err_text],
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"Your previous JSON failed schema validation: {err_text}. Return corrected JSON only.",
+                    }
+                )
+
+            if attempt <= request.max_retries and last_error and last_error.retryable:
+                backoff = min(2.0 ** (attempt - 1) * 0.25, 2.0)
+                logger.warning(
+                    "llama.cpp retry %d (%s) after %.2fs", attempt, last_error.code, backoff
+                )
                 time.sleep(backoff)
             else:
                 break

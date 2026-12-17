@@ -35,7 +35,7 @@ from medai.p11_memory.manager import ClinicalRecordStoreItem, ContextualMemoryMa
 from medai.p13_agent.tools import ClinicalToolkit, ServerBoundScope
 from medai.p13_agent.workflow import BriefRequest, ClinicalAgentRunner, ClinicalBriefResponse
 
-from .records import audit, check, query, save
+from .records import audit, check, query, require_scope, save
 
 _CATALOG = VersionedProductCatalog()
 _ABDM = AbdmHiuConsentManager(environment="sandbox")
@@ -175,17 +175,20 @@ def _hydrate_patient_from_rls_conn(
     pid: str,
     *,
     persist_projections: bool = True,
+    enforce_rls_check: bool = True,
 ) -> tuple[ContextualMemoryManager, HybridMedicalRAG, str]:
-    """Read ONLY RLS-visible rows from clinical.records and build/persist IPS, KG & Hybrid RAG (A12, A13, A22, A23)."""
+    """Read ONLY visible rows from clinical.records and build/persist IPS, KG & Hybrid RAG (A12, A13, A22, A23, P09-05)."""
     from medai.p09_embeddings.chunker import ClinicalChunk
 
-    check(conn, pid)
+    if enforce_rls_check:
+        check(conn, pid)
     previous = None
     dirty = False
     if persist_projections:
         # Same transaction lock as the invalidation trigger. Later edits enqueue after commit.
         query(conn, "SELECT pg_advisory_xact_lock(hashtextextended(:pid, 912))", pid=pid)
-        check(conn, pid)
+        if enforce_rls_check:
+            check(conn, pid)
         previous = (
             query(
                 conn,
@@ -385,19 +388,33 @@ def _hydrate_patient_from_rls_conn(
     return mem, rag, "postgres_rebuilt_and_persisted"
 
 
+def rebuild_and_persist_patient_memory(
+    conn: Any, pid: str
+) -> tuple[ContextualMemoryManager, HybridMedicalRAG, str]:
+    """Background worker entrypoint (P09-05): recompute IPS, KG, and 768d pgvector chunks."""
+    return _hydrate_patient_from_rls_conn(
+        conn, pid, persist_projections=True, enforce_rls_check=False
+    )
+
+
 def install(api: Any, auth: Any) -> None:
     """Mount AI Memory, Hybrid RAG, Medicine Intelligence & Clinical Agent onto backend/main.py."""
 
     @api.get("/v1/patients/{pid}/ips")
     def get_live_ips(pid: str, owner=auth) -> dict[str, Any]:
         conn, _ = owner
+        check(conn, pid)
+        require_scope(conn, pid, "timeline:read")
         mem, _, _ = _hydrate_patient_from_rls_conn(conn, pid)
+        require_scope(conn, pid, "timeline:read")
         audit(conn, pid, "read-ips")
         return mem.get_ips(pid).model_dump(mode="json")
 
     @api.post("/v1/patients/{pid}/search/hybrid")
     def search_live_hybrid(pid: str, body: HybridQueryBody, owner=auth) -> dict[str, Any]:
         conn, _ = owner
+        check(conn, pid)
+        require_scope(conn, pid, "search:read")
         mem, rag, index_source = _hydrate_patient_from_rls_conn(conn, pid)
         audit(conn, pid, "read-hybrid")
         flt = VectorSearchFilter(patient_id=pid, authorized_patient_ids={pid})
@@ -409,12 +426,16 @@ def install(api: Any, auth: Any) -> None:
             index_source=index_source,
             ips_version=mem.get_ips(pid).version,
         )
+        # Re-verify committed revocation/expiry BEFORE delivering search results (A06)
         check(conn, pid)
+        require_scope(conn, pid, "search:read")
         return payload
 
     @api.post("/v1/patients/{pid}/briefs", response_model=ClinicalBriefResponse)
     def generate_live_brief(pid: str, body: BriefRequest, owner=auth) -> ClinicalBriefResponse:
         conn, viewer = owner
+        check(conn, pid)
+        require_scope(conn, pid, "brief:read")
         mem, rag, _ = _hydrate_patient_from_rls_conn(conn, pid)
         audit(conn, pid, "read-brief")
         tk = ClinicalToolkit(
@@ -425,7 +446,51 @@ def install(api: Any, auth: Any) -> None:
         )
         runner = ClinicalAgentRunner(tk)
         response = runner.run(body.query, thread_id=f"pg:{pid}:{viewer['id']}")
+        # Re-verify committed revocation/expiry BEFORE delivering brief (A06)
         check(conn, pid)
+        require_scope(conn, pid, "brief:read")
+        return response
+
+    @api.post("/v1/consultations/{grant_id}/brief", response_model=ClinicalBriefResponse)
+    def generate_consultation_brief(
+        grant_id: str, body: BriefRequest, owner=auth
+    ) -> ClinicalBriefResponse:
+        """Scoped clinician brief endpoint (A06): verifies 'brief:read' before AND after generation."""
+        conn, viewer = owner
+        bundle = query(
+            conn, "SELECT clinical.consult_bundle(:g, 'brief:read')", g=grant_id
+        ).scalar()
+        if not bundle:
+            raise HTTPException(404, "Unavailable or unpermitted consultation grant")
+        target_pid = str(bundle["patient_id"])
+        mem = ContextualMemoryManager()
+        rag = HybridMedicalRAG()
+        mem.rag = rag
+        mem.set_demographics(target_pid, {"name": bundle.get("patient_name") or target_pid})
+        for row in bundle.get("records") or []:
+            item = _row_to_memory_item(target_pid, dict(row))
+            if item is not None:
+                mem.upsert_record(item, rebuild=False)
+        mem.rebuild_patient_memory(target_pid, version=1)
+        tk = ClinicalToolkit(
+            ServerBoundScope(
+                patient_id=target_pid,
+                authorized_patient_ids={target_pid},
+                actor_id=viewer["id"],
+            ),
+            memory=mem,
+            rag=rag,
+            catalog=_CATALOG,
+        )
+        runner = ClinicalAgentRunner(tk)
+        response = runner.run(body.query, thread_id=f"consult:{grant_id}:{viewer['id']}")
+        # Re-verify active, unexpired, unrevoked consultation grant BEFORE delivery (A06)
+        still_allowed = query(
+            conn, "SELECT clinical.consult_verify(:g, 'brief:read')", g=grant_id
+        ).scalar()
+        if still_allowed != target_pid:
+            raise HTTPException(404, "Consultation grant revoked or expired before delivery")
+        audit(conn, viewer["id"], "read-consultation-brief", grant_id=grant_id)
         return response
 
     @api.post("/v1/medicine/resolve", response_model=ResolutionResult)
@@ -574,6 +639,7 @@ def install(api: Any, auth: Any) -> None:
     def ingest_abdm_bundle(pid: str, body: AbdmBundleIngestBody, owner=auth) -> AbdmIngestResult:
         conn, _ = owner
         check(conn, pid)
+        require_scope(conn, pid, "records:write")
         try:
             res = _ABDM.ingest_hi_bundle(
                 patient_id=pid,
@@ -617,6 +683,7 @@ def install(api: Any, auth: Any) -> None:
 
         conn, _ = owner
         check(conn, pid)
+        require_scope(conn, pid, "records:write")
         if not body.consented:
             raise HTTPException(403, "Explicit wearable import consent required")
         try:

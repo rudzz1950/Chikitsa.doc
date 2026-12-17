@@ -2,7 +2,6 @@
 
 import hashlib
 import os
-import re
 import secrets
 from typing import Literal
 from uuid import UUID, uuid4
@@ -13,7 +12,6 @@ from sqlalchemy import text
 
 from .auth import deliver, digest
 from .db import database
-from .extract import matches_patient
 from .records import Strict, audit, one, query
 
 
@@ -58,6 +56,10 @@ class Consultation(Strict):
     doctor_id: str = Field(min_length=1, max_length=36)
     purpose: str = Field(min_length=3, max_length=150)
     minutes: int = Field(ge=1, le=1440)
+    scopes: list[Literal["timeline:read", "brief:read"]] = Field(
+        default_factory=lambda: ["timeline:read", "brief:read"],
+        min_length=1,
+    )
 
 
 def manage(c, op, body, fresh, dest=None):
@@ -150,17 +152,18 @@ def install(api, auth, engine):
             grant_id=str(uuid4()),
             patient_id=owner[1]["id"],
             grantee_id=body.doctor_id,
-            scopes={"timeline:read"},
+            scopes=set(body.scopes),
             purpose=body.purpose,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=body.minutes),
         )
         if not query(
             owner[0],
-            "SELECT clinical.consult_action(:g,:d,:purpose,:expires)",
+            "SELECT clinical.consult_action_scoped(:g,:d,:purpose,:expires,:scopes)",
             g=grant.grant_id,
             d=grant.grantee_id,
             purpose=grant.purpose,
             expires=grant.expires_at,
+            scopes=list(body.scopes),
         ).scalar():
             raise HTTPException(403, "Unavailable clinician")
         return grant
@@ -236,9 +239,11 @@ def install(api, auth, engine):
                 i=body.issuer,
                 l=body.local_id,
             )
-        from .import_proof import verify_delivery
+        from .fhir_validator import PROFILE_VERSION, validate_fhir_resource
+        from .import_proof import canonical_import, verify_delivery
 
         verify_delivery(c, me["id"], body)
+        receipt_hash = hashlib.sha256(canonical_import(me["id"], body)).hexdigest()
         allowed = {"Observation", "DiagnosticReport"}
         if body.category == "hospital":
             allowed.update(
@@ -255,30 +260,17 @@ def install(api, auth, engine):
                 ]
             )
         result = []
+        reconciled = []
         conflicts = []
         for item in body.resources:
             kind = item.get("resourceType")
-            if (
-                not isinstance(kind, str)
-                or kind not in allowed
-                or not matches_patient(item, body.local_id or me["id"])
-                or not isinstance(item.get("id"), str)
-                or not re.fullmatch(r"[A-Za-z0-9.-]{1,64}", item["id"])
-                or ("status" in item and not isinstance(item["status"], str))
-                or any(
-                    not isinstance(item[key], dict)
-                    for key in (
-                        "valueQuantity",
-                        "code",
-                        "medicationCodeableConcept",
-                        "clinicalStatus",
-                        "verificationStatus",
-                        "effectivePeriod",
-                    )
-                    if key in item
-                )
-            ):
-                raise HTTPException(422, "Resource type or subject mismatch")
+            validation_errors = validate_fhir_resource(
+                item,
+                expected_patient_id=body.local_id or me["id"],
+                allowed_types=allowed,
+            )
+            if validation_errors:
+                raise HTTPException(422, "; ".join(validation_errors[:3]))
             try:
                 day = event_day(item)
             except (TypeError, AttributeError, ValueError):
@@ -288,11 +280,20 @@ def install(api, auth, engine):
             source = hashlib.sha256(
                 json.dumps([body.issuer, body.local_id, kind, item["id"]]).encode()
             ).hexdigest()
+            sid = "import-" + source
+            existed = bool(
+                query(
+                    c,
+                    "SELECT 1 FROM clinical.records WHERE patient_id=:p AND source_id=:s",
+                    p=me["id"],
+                    s=sid,
+                ).scalar()
+            )
             try:
                 saved = save(
                     c,
                     me["id"],
-                    "import-" + source,
+                    sid,
                     kind,
                     day,
                     item,
@@ -301,23 +302,40 @@ def install(api, auth, engine):
             except HTTPException as exc:
                 if exc.status_code != 409:
                     raise
-                conflicts.append("import-" + source)
+                conflicts.append(sid)
                 audit(
                     c,
                     me["id"],
                     "import-conflict",
-                    source_id="import-" + source,
+                    source_id=sid,
                     issuer=body.issuer,
                     local_id=body.local_id,
                     submitted=item,
                 )
             else:
                 result.append(saved["source_id"])
-        audit(c, me["id"], "import", issuer=body.issuer, records=result)
-        return {"records": result, "quarantined": conflicts}
+                if existed:
+                    reconciled.append(saved["source_id"])
+        audit(
+            c,
+            me["id"],
+            "import",
+            issuer=body.issuer,
+            records=result,
+            reconciled=reconciled,
+            validation_profile=PROFILE_VERSION,
+            receipt_hash=receipt_hash,
+        )
+        return {
+            "records": result,
+            "reconciled": reconciled,
+            "quarantined": conflicts,
+            "validation_profile": PROFILE_VERSION,
+            "receipt_hash": receipt_hash,
+        }
 
 
-def review(c, ticket, decision, reviewer, evidence):
+def review(c, ticket, decision, reviewer, evidence, *, role="guardian_read", expires_at=None):
     """Offline synthetic reviewer only. Never accepts an approval from an API client."""
     item = one(
         c,
@@ -332,13 +350,31 @@ def review(c, ticket, decision, reviewer, evidence):
     if decision == "approved" and item["kind"] == "guardian":
         if item["requester"] == item["external_id"]:
             raise ValueError("Self grant")
+        if role == "guardian_write":
+            grant_scopes = [
+                "timeline:read",
+                "records:write",
+                "documents:read",
+                "documents:write",
+                "brief:read",
+                "search:read",
+                "demographics:write",
+            ]
+        elif role == "guardian_read":
+            grant_scopes = ["timeline:read", "brief:read", "search:read"]
+        else:
+            raise ValueError("Unsupported guardian role")
         query(
             c,
-            """INSERT INTO clinical.profile_grants(account_id,patient_id)
-             SELECT id,:target FROM clinical.accounts WHERE principal=:p
-             ON CONFLICT(account_id,patient_id) DO UPDATE SET revoked_at=NULL""",
+            """INSERT INTO clinical.profile_grants(account_id,patient_id,role,scopes,expires_at)
+             SELECT id,:target,:role,:scopes,:expires_at FROM clinical.accounts WHERE principal=:p
+             ON CONFLICT(account_id,patient_id) DO UPDATE
+               SET revoked_at=NULL, role=excluded.role, scopes=excluded.scopes, expires_at=excluded.expires_at""",
             target=item["external_id"],
             p=item["requester"],
+            role=role,
+            scopes=grant_scopes,
+            expires_at=expires_at,
         )
     query(
         c,

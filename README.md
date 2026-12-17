@@ -13,8 +13,8 @@ Each architectural layer is maintained on a dedicated branch and integrated clea
 | Branch | Scope | Key Modules |
 |---|---|---|
 | `main` | Full integrated end-to-end codebase | All layers combined |
-| `database` | Schema, migrations, RLS & backup/restore | `backend/migrations/001..014`, `docker/postgres/`, `backend/db.py`, `backend/backup.py`, `deploy/scripts/` |
-| `backend` | Core API, Auth, EMPI, Ingestion & AI Bridge | `backend/main.py`, `auth.py`, `authority.py`, `records.py`, `empi.py`, `documents.py`, `extract.py`, `worker.py`, `ai_bridge.py`, `runtime.py` |
+| `database` | Schema, migrations, RLS & backup/restore | `backend/migrations/001..016`, `docker/postgres/`, `backend/db.py`, `backend/backup.py`, `deploy/scripts/` |
+| `backend` | Core API, Auth, EMPI, Ingestion & AI Bridge | `backend/main.py`, `auth.py`, `authority.py`, `fhir_validator.py`, `records.py`, `empi.py`, `documents.py`, `extract.py`, `worker.py`, `ai_bridge.py`, `runtime.py` |
 | `ai-engine` | Clinical AI, RAG, Memory & Medicine Intelligence | `src/medai/` (`u1_data`, `p04_abdm`, `p06_llm`, `p07_medicine`, `p09_embeddings`, `p10_rag`, `p11_memory`, `p12_wearables`, `p13_agent`, `p14_security`, `p15_evals`, `api`) |
 | `frontend` | Patient & Clinician Mobile-First PWA | `frontend/` (Next.js 15 App Router, 15 routes, camera prescription capture, ABDM & wearable import tabs) |
 | `infra-ci` | Containers, Reverse Proxy, CI/CD & Test Suite | `deploy/`, `docker/`, `.github/workflows/ci.yml`, `scripts/`, `tests/` |
@@ -38,7 +38,7 @@ Each architectural layer is maintained on a dedicated branch and integrated clea
 - Python 3.10+ with [`uv`](https://docs.astral.sh/uv/)
 - Node.js 22+ (`npm`)
 - PostgreSQL 16 (local or Docker `pgvector/pgvector:pg16`) & Redis 7
-- Optional for local GPU multimodal LLM inference: [Ollama](https://ollama.com/) (`ollama pull medgemma:4b`)
+- Optional for local GPU LLM inference: [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server` Vulkan/CUDA, `MEDAI_LLM_FALLBACK=llamacpp`) or [Ollama](https://ollama.com/) (`MEDAI_LLM_FALLBACK=ollama`, e.g. `medgemma:4b`). When unavailable or on schema/timeout failure, extraction degrades cleanly to deterministic PyMuPDF/OCR + mandatory human review.
 
 ### 2. Install Dependencies
 ```bash
@@ -68,6 +68,9 @@ cd frontend; npm run build; cd ..
 
 # Or run the live 9-step PostgreSQL RLS end-to-end verifier
 uv run python scripts/verify_e2e_live.py
+
+# Benchmark local quantized GGUF models on held-out Indian fixtures (llama.cpp Vulkan/CUDA or Ollama)
+uv run python scripts/benchmark_local_llm.py --provider llamacpp --models .local/models/model_a.gguf .local/models/model_b.gguf
 ```
 
 ### 6. Production Container Stack

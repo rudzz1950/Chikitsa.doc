@@ -2,11 +2,17 @@ import json
 import os
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
 from test_identity import challenge, db, register  # noqa: F401
 
 from backend.authority import review
 from backend.main import create_app
+
+pytestmark = pytest.mark.skipif(
+    not (os.getenv("TEST_MEDAI_ADMIN_URL") and os.getenv("TEST_MEDAI_API_URL")),
+    reason="Dedicated Postgres URLs required",
+)
 
 
 def test_recovery_and_consent(db, tmp_path):  # noqa: F811 - imported pytest fixture

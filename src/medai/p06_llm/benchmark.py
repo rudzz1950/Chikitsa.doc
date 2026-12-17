@@ -89,6 +89,7 @@ class ModelBenchmarkResult(BaseModel):
     avg_latency_ms: float
     total_prompt_tokens: int
     total_completion_tokens: int
+    peak_vram_mb: int | None = None
 
 
 HELD_OUT_FIXTURE_CASES: list[tuple[str, ExtractionDocType]] = [
@@ -100,12 +101,65 @@ HELD_OUT_FIXTURE_CASES: list[tuple[str, ExtractionDocType]] = [
 ]
 
 
+def _extract_fixture_inputs(
+    fixtures_dir: Path,
+    fixture_key: str,
+    *,
+    include_images: bool = False,
+) -> tuple[str | None, list[Path]]:
+    """Load real text (PyMuPDF / RapidOCR) and optional image path for live LLM gateways."""
+    pdf_path = fixtures_dir / f"{fixture_key}.pdf"
+    png_path = fixtures_dir / f"{fixture_key}.png"
+    if pdf_path.is_file():
+        import pymupdf
+
+        with pymupdf.open(pdf_path) as doc:
+            text = "\n".join(page.get_text("text") for page in doc).strip()
+        return text or None, []
+    if png_path.is_file():
+        images = [png_path] if include_images else []
+        try:
+            from backend.extract import lines as extract_lines
+
+            ocr_rows = list(extract_lines(png_path.read_bytes(), "image/png"))
+            text = "\n".join(row[2] for row in ocr_rows).strip()
+        except (OSError, ValueError, RuntimeError, ImportError):
+            text = None
+        return text or None, images
+    return None, []
+
+
+def _query_gpu_vram_used_mb() -> int | None:
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return int(float(out.stdout.strip().splitlines()[0].strip()))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def evaluate_gateway_on_fixtures(
     gateway: ModelGateway,
     fixtures_dir: Path,
     cases: list[tuple[str, ExtractionDocType]] = HELD_OUT_FIXTURE_CASES,
+    *,
+    include_images: bool = False,
+    timeout_seconds: float = 90.0,
+    max_retries: int = 1,
 ) -> ModelBenchmarkResult:
     """Score any ModelGateway against saved Indian extraction fixtures (field accuracy + hallucination check)."""
+    from medai.p06_llm.gateway import FixtureReplayGateway
+
+    is_replay = isinstance(gateway, FixtureReplayGateway)
     schema_passes = 0
     total_fields = 0
     exact_matches = 0
@@ -115,15 +169,34 @@ def evaluate_gateway_on_fixtures(
     latencies: list[float] = []
     prompt_tokens = 0
     completion_tokens = 0
+    peak_vram: int | None = None
 
     for fixture_key, doc_type in cases:
         expected_path = fixtures_dir / f"{fixture_key}.expected.json"
         expected = json.loads(expected_path.read_text(encoding="utf-8"))
-        req = InferenceRequest(doc_type=doc_type, fixture_key=fixture_key)
+        doc_text: str | None = None
+        img_paths: list[Path] = []
+        if not is_replay:
+            doc_text, img_paths = _extract_fixture_inputs(
+                fixtures_dir, fixture_key, include_images=include_images
+            )
+        req = InferenceRequest(
+            doc_type=doc_type,
+            document_text=doc_text,
+            image_paths=img_paths,
+            fixture_key=fixture_key,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+        )
         try:
             resp = gateway.extract_structured(req)
         except GatewayError:
             continue
+
+        if not is_replay:
+            used_mb = _query_gpu_vram_used_mb()
+            if used_mb is not None:
+                peak_vram = max(peak_vram or 0, used_mb)
 
         schema_passes += int(resp.metrics.schema_valid)
         latencies.append(resp.metrics.latency_ms)
@@ -157,4 +230,5 @@ def evaluate_gateway_on_fixtures(
         avg_latency_ms=round(sum(latencies) / max(len(latencies), 1), 2),
         total_prompt_tokens=prompt_tokens,
         total_completion_tokens=completion_tokens,
+        peak_vram_mb=peak_vram,
     )

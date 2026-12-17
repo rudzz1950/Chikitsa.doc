@@ -25,6 +25,13 @@ def _configured_llm_gateway():
             base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
             model_id=os.getenv("OLLAMA_MODEL", "medgemma-4b-it:q4_0"),
         )
+    if mode == "llamacpp":
+        from medai.p06_llm.gateway import LlamaCppServerGateway
+
+        return LlamaCppServerGateway(
+            base_url=os.getenv("LLAMACPP_BASE_URL", "http://127.0.0.1:18088"),
+            model_id=os.getenv("LLAMACPP_MODEL", "local-gguf"),
+        )
     return None
 from .runtime import validate_runtime
 
@@ -46,6 +53,7 @@ def engine():
 
 
 def dispatch(db):
+    dispatched = 0
     with db.begin() as c:
         items = query(
             c,
@@ -59,7 +67,32 @@ def dispatch(db):
                 id=jid,
                 t=task,
             )
-        return len(items)
+        dispatched += len(items)
+    dispatched += dispatch_memory(db)
+    return dispatched
+
+
+def dispatch_memory(db):
+    """P09-05: Dispatch due background embedding jobs from clinical.memory_reindex_queue."""
+    with db.begin() as c:
+        rows = query(
+            c,
+            """SELECT patient_id FROM clinical.memory_reindex_queue
+               WHERE lease_until IS NULL OR lease_until <= clock_timestamp()
+               ORDER BY enqueued_at LIMIT 20 FOR UPDATE SKIP LOCKED""",
+        ).all()
+        for (pid,) in rows:
+            lease = uuid4()
+            query(
+                c,
+                """UPDATE clinical.memory_reindex_queue
+                   SET lease_id=:lease, lease_until=clock_timestamp()+interval '5 minutes'
+                   WHERE patient_id=:pid""",
+                lease=lease,
+                pid=pid,
+            )
+            reindex_patient_memory.delay(pid, str(lease))
+        return len(rows)
 
 
 @app.task
@@ -67,12 +100,73 @@ def process(jid, task):
     run(engine(), UUID(jid), task)
 
 
+@app.task
+def reindex_patient_memory(pid, lease_id=None):
+    run_memory_reindex(engine(), pid, lease_id=lease_id)
+
+
+def run_memory_reindex(db, pid, lease_id=None):
+    """P09-05: Recompute IPS, KG, and 768-dim pgvector chunk embeddings for a dirty patient."""
+    from .ai_bridge import rebuild_and_persist_patient_memory
+
+    with db.begin() as c:
+        row = (
+            query(
+                c,
+                "SELECT patient_id, lease_id FROM clinical.memory_reindex_queue WHERE patient_id=:pid FOR UPDATE",
+                pid=pid,
+            )
+            .mappings()
+            .first()
+        )
+        if not row:
+            return None
+        if lease_id is not None and row["lease_id"] is not None and str(row["lease_id"]) != str(lease_id):
+            return None
+        mem, rag, status = rebuild_and_persist_patient_memory(c, pid)
+        return {
+            "patient_id": pid,
+            "status": status,
+            "ips_version": mem.get_ips(pid).version,
+            "chunk_count": len(rag.vector_store._chunks),
+            "embedding_model_id": rag.embedder.model_id,
+        }
+
+
+def run_pending_memory_reindexes(db):
+    """Synchronously drain due memory_reindex_queue items (used in local tests and CLI drills)."""
+    with db.connect() as c:
+        pids = [
+            row[0]
+            for row in query(
+                c,
+                """SELECT patient_id FROM clinical.memory_reindex_queue
+                   WHERE lease_until IS NULL OR lease_until <= clock_timestamp()
+                   ORDER BY enqueued_at LIMIT 50""",
+            ).all()
+        ]
+    results = []
+    for pid in pids:
+        out = run_memory_reindex(db, pid)
+        if out is not None:
+            results.append(out)
+    return results
+
+
 def _allowed(c, row):
     return not row["revoked"] and (
         row["patient_id"] == row["uploader"]
         or c.scalar(
-            text("""SELECT EXISTS(SELECT 1 FROM clinical.accounts a JOIN clinical.profile_grants g
-            ON g.account_id=a.id WHERE a.principal=:u AND g.patient_id=:p AND g.revoked_at IS NULL)"""),
+            text("""SELECT EXISTS(
+                SELECT 1
+                FROM clinical.accounts a
+                JOIN clinical.profile_grants g ON g.account_id = a.id
+                WHERE a.principal = :u
+                  AND g.patient_id = :p
+                  AND g.revoked_at IS NULL
+                  AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+                  AND 'documents:write' = ANY(g.scopes)
+            )"""),
             {"u": row["uploader"], "p": row["patient_id"]},
         )
     )

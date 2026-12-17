@@ -11,7 +11,7 @@ from fastapi import HTTPException, Request, Response
 from minio import Minio
 from pydantic import BaseModel, Field
 
-from .records import audit, check, one, query, save
+from .records import audit, check, one, query, require_scope, save
 
 BUCKET = "clinical-originals"
 
@@ -138,6 +138,7 @@ def install(api, auth):
     async def upload(pid: str, request: Request, consent: bool, owner=auth):
         c = owner[0]
         check(c, pid)
+        require_scope(c, pid, "documents:write")
         if not consent:
             raise HTTPException(403, "Explicit processing consent required")
         media = request.headers.get("content-type", "").split(";")[0]
@@ -171,6 +172,7 @@ def install(api, auth):
             m=media,
         ).scalar()
         if inserted:
+            require_scope(c, pid, "documents:write")
             await run_in_threadpool(vault, checksum, pid, raw)
         return one(
             c,
@@ -188,6 +190,8 @@ def install(api, auth):
     @api.post("/v1/jobs/{jid}/retry")
     def retry(jid: UUID, revision: int, owner=auth):
         c = owner[0]
+        existing = job(c, jid)
+        require_scope(c, existing["patient_id"], "documents:write")
         row = (
             query(
                 c,
@@ -207,10 +211,13 @@ def install(api, auth):
     @api.get("/v1/jobs/{jid}/original")
     def original(jid: UUID, owner=auth):
         row = job(owner[0], jid)
+        require_scope(owner[0], row["patient_id"], "documents:read")
         if row["state"] not in ("review", "accepted", "rejected"):
             raise HTTPException(409, "Quarantined")
         raw = vault(row["checksum"], row["patient_id"])
+        # Re-verify unrevoked document & active scope AFTER vault IO before streaming bytes (A06)
         job(owner[0], jid)
+        require_scope(owner[0], row["patient_id"], "documents:read")
         audit(owner[0], row["patient_id"], "read-original", job=jid)
         return Response(
             raw,
@@ -226,6 +233,7 @@ def install(api, auth):
     def revoke(jid: UUID, owner=auth):
         c = owner[0]
         row = job(c, jid)
+        require_scope(c, row["patient_id"], "documents:write")
         query(
             c, "UPDATE clinical.documents SET revoked=true,revision=revision+1 WHERE id=:id", id=jid
         )
@@ -238,6 +246,7 @@ def install(api, auth):
         row = one(
             c, "SELECT * FROM clinical.documents WHERE id=:id AND NOT revoked FOR UPDATE", id=jid
         )
+        require_scope(c, row["patient_id"], "documents:write")
         if row["revision"] != body.revision or row["state"] != "review":
             raise HTTPException(409, "Stale revision")
         candidates = row["candidates"]
