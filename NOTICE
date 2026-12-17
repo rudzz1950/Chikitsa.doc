@@ -1,0 +1,73 @@
+Chikitsa.doc — Patient Contextual Memory & Clinical AI Platform
+Copyright 2026 Anirudh Bharadwaj
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+===============================================================================
+Third-Party Software & Copyleft Dependency Notices
+===============================================================================
+
+This repository references third-party packages and container images that carry
+their own licenses. Recipients distributing or deploying this software must
+comply with the licenses of all installed runtime dependencies, including:
+
+- PyMuPDF (`pymupdf`): Licensed under GNU AGPL-3.0-only (commercial license
+  available from Artifex Software). If you distribute or host a closed-source
+  derivative, either comply with AGPL-3.0, obtain a commercial PyMuPDF license,
+  or replace `pymupdf` with a permissive PDF library (e.g., `pdfplumber`/`pypdf`).
+- MinIO Server (`minio/minio` container image): Licensed under GNU AGPL-3.0-only
+  (the Python `minio` client SDK is Apache-2.0). Production deployments may use
+  any S3-compatible object store.
+- ClamAV (`clamscan`): Licensed under GNU GPL-2.0-only (invoked as a separate
+  quarantine scanner process).
+- Core Python & JS dependencies (FastAPI, Pydantic, SQLAlchemy, psycopg,
+  pgvector, Celery, RapidOCR, FastEmbed, LangChain, LangGraph, Next.js, React)
+  are governed by their respective MIT, BSD, Apache-2.0, and LGPL licenses.
+
+===============================================================================
+Clinical Terminology & Standards Notices
+===============================================================================
+
+This repository contains code that references public clinical coding standards
+for synthetic evaluation and interoperability. No third-party terminology
+entitlement or distribution license is granted by this repository:
+
+- HL7 FHIR R4: HL7(R) and FHIR(R) are registered trademarks of Health Level
+  Seven International (CC0 1.0 public specification).
+- ABDM FHIR Profiles (v6.5.0): National Resource Centre for EHR Standards
+  (NRCeS) / National Health Authority (NHA), India.
+- LOINC: This software references LOINC codes (https://loinc.org). LOINC is
+  copyright (c) 1995-2026, Regenstrief Institute, Inc. and the Logical
+  Observation Identifiers Names and Codes (LOINC) Committee, available at no
+  cost under the LOINC License (https://loinc.org/license/).
+- UCUM: Unified Code for Units of Measure, copyright (c) Regenstrief Institute,
+  Inc. (https://ucum.org).
+- RxNorm & openFDA: Public APIs provided by the U.S. National Library of
+  Medicine (NLM) and the U.S. Food and Drug Administration (FDA).
+- ICD-10 / ICD-10-CM: World Health Organization (WHO) / U.S. CDC/NCHS.
+- SNOMED CT: SNOMED CT is owned by SNOMED International. No SNOMED CT content
+  or affiliate entitlement is distributed in this repository; an independent
+  SNOMED CT affiliate license (or NRCeS India national license) is required
+  prior to production clinical distribution.
+- NLEM 2022 / PMBJP Jan Aushadhi: Publicly published Indian essential medicine
+  and generic product reference lists.
+
+===============================================================================
+AI Model Weights Notice
+===============================================================================
+
+No model weights are distributed in this repository. Optional self-hosted
+models downloaded separately are subject to their own licenses and terms:
+
+- MedGemma: Subject to the Google Health AI Developer Foundations Terms of Use.
+- BAAI/bge-small-en-v1.5 (MIT), Xenova/ms-marco-MiniLM-L-6-v2 (Apache-2.0),
+  Qwen2.5 (Apache-2.0), SmolLM2 (Apache-2.0), llama.cpp (MIT).
+
+===============================================================================
+Clinical & Regulatory Disclaimer
+===============================================================================
+
+This software is provided for synthetic evaluation, research, and engineering
+development only. It is NOT a certified medical device and is NOT approved for
+real patient data (PHI) or clinical decision-making without independent privacy
+(DPDP/HIPAA), clinical safety, regulatory, and security sign-offs.

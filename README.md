@@ -79,3 +79,12 @@ cp deploy/.env.prod.example deploy/.env.prod
 # Populate real secrets & restricted PostgreSQL roles (medai_api, medai_ingest)
 docker compose -f deploy/docker-compose.prod.yml up -d --build
 ```
+
+---
+
+## License & Third-Party Notices
+
+This repository is licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+- **Copyleft runtime dependencies:** `pymupdf` (PyMuPDF) and the optional `minio/minio` container image are licensed under **GNU AGPL-3.0-only**; commercial/closed-source deployments should comply with AGPL-3.0, obtain a commercial license, or swap them for permissive alternatives (`pdfplumber`/`pypdf` and a managed S3-compatible store).
+- **Clinical terminologies & model weights:** No proprietary terminology tables or LLM weights are bundled in this repo. Independent licenses/terms apply to **SNOMED CT**, **LOINC**, **MedGemma**, and other external resources — see [NOTICE](NOTICE).

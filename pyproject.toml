@@ -3,6 +3,8 @@ name = "medai-platform"
 version = "0.1.0"
 description = "Patient Contextual Memory & Clinical AI Platform (Modules U1-U6)"
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Anirudh Bharadwaj" }]
 requires-python = ">=3.10"
 dependencies = [
     "celery[redis]>=5.4",
