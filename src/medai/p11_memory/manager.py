@@ -49,6 +49,8 @@ class ContextualMemoryManager:
     def __init__(self, rag: HybridMedicalRAG | None = None) -> None:
         self.rag = rag
         self.kg = TemporalKnowledgeGraph()
+        if self.rag is not None and getattr(self.rag, "kg", None) is None:
+            self.rag.kg = self.kg
         self._records: dict[str, dict[str, ClinicalRecordStoreItem]] = defaultdict(dict)
         self._demographics: dict[str, dict[str, Any]] = {}
         self._feed_freshness: dict[str, dict[str, str | None]] = {}

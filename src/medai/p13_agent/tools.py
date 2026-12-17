@@ -325,6 +325,34 @@ class ClinicalToolkit:
             "verified_records": verified,
         }
 
+    def compute_clinical_scores(self) -> dict[str, Any]:
+        """Compute deterministic clinical scores (CKD-EPI 2021 eGFR, HbA1c eAG) from verified patient records."""
+        from medai.p11_memory.analytics import analyze_clinical_trajectories
+
+        pid = self._authorize()
+        report = analyze_clinical_trajectories(self.memory, pid)
+        return {
+            "patient_id": pid,
+            "derived_scores": [s.model_dump() for s in report.derived_scores],
+            "missing_monitoring_checks": report.missing_monitoring_checks,
+        }
+
+    def get_clinical_trajectory_alerts(self) -> list[dict[str, Any]]:
+        """Detect KDIGO AKI, rapid eGFR decline, HbA1c worsening, and lipid trajectory alerts."""
+        from medai.p11_memory.analytics import analyze_clinical_trajectories
+
+        pid = self._authorize()
+        report = analyze_clinical_trajectories(self.memory, pid)
+        for alert in report.trajectory_alerts:
+            self._record_evidence(
+                alert.alert_id,
+                alert.cited_dates[-1] if alert.cited_dates else None,
+                "Clinical Trajectory Analytics",
+                alert.evidence_summary,
+                "verified",
+            )
+        return [a.model_dump() for a in report.trajectory_alerts]
+
 
 # =============================================================================
 # P13-07: LangChain StructuredTool Wrappers (Zero patient_id in LLM schemas!)
@@ -380,4 +408,6 @@ def build_langchain_tools(toolkit: ClinicalToolkit) -> list[StructuredTool]:
         StructuredTool.from_function(toolkit.search_patient_notes, name="search_patient_notes", description="Hybrid search over authorized patient clinical notes.", args_schema=_SearchArgs),
         StructuredTool.from_function(toolkit.search_clinical_knowledge, name="search_clinical_knowledge", description="Search separate external clinical guidelines and drug labels.", args_schema=_SearchArgs),
         StructuredTool.from_function(toolkit.verify_clinical_evidence, name="verify_clinical_evidence", description="Verify every cited record ID against session evidence ledger.", args_schema=_VerifyArgs),
+        StructuredTool.from_function(toolkit.compute_clinical_scores, name="compute_clinical_scores", description="Compute deterministic clinical scores (CKD-EPI 2021 eGFR, HbA1c eAG) from verified patient labs.", args_schema=_NoArgs),
+        StructuredTool.from_function(toolkit.get_clinical_trajectory_alerts, name="get_clinical_trajectory_alerts", description="Detect KDIGO AKI, rapid eGFR decline, and glycemic deterioration trends from dated labs.", args_schema=_NoArgs),
     ]

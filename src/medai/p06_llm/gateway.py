@@ -35,8 +35,10 @@ _REDACT_PATTERNS = [
 
 
 def redact_for_logs(text: str) -> str:
-    """Strip sensitive tokens, contact details, and patient IDs before emitting any log message."""
-    out = text
+    """Strip sensitive tokens, contact details, Indian IDs, and patient names before emitting any log message."""
+    from medai.p14_security.phi_deid import deidentify_clinical_text
+
+    out = deidentify_clinical_text(text).redacted_text
     for pattern, replacement in _REDACT_PATTERNS:
         out = pattern.sub(replacement, out)
     return out

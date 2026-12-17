@@ -38,9 +38,22 @@ class GraphEdge(BaseModel):
     target_node_id: str
     relation: str
     event_time: str | None = None
+    valid_from: str | None = None
+    valid_until: str | None = None
+    recorded_at: str | None = None
+    superseded_by: str | None = None
     source_ref_id: str | None = None
     is_hypothesis: bool = False
     properties: dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphRetrievalHit(BaseModel):
+    node_id: str
+    fhir_ref: str | None = None
+    node_type: NodeType
+    label: str
+    ppr_score: float
+    hop_from_seed: int | None = None
 
 
 class RecurringPatternEpisode(BaseModel):
@@ -253,3 +266,158 @@ class TemporalKnowledgeGraph:
                     }
                 )
         return results
+
+    def query_bitemporal(
+        self,
+        patient_id: str,
+        event_date: str,
+        *,
+        knowledge_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Bi-temporal clinical query: clinical state active on `event_date` as known by `knowledge_date`."""
+        ev_d = date.fromisoformat(event_date[:10])
+        kn_d = date.fromisoformat(knowledge_date[:10]) if knowledge_date else None
+
+        active_nodes: list[GraphNode] = []
+        for node in self.get_nodes(patient_id):
+            rec_at = node.properties.get("recorded_at")
+            if (
+                kn_d is not None
+                and isinstance(rec_at, str)
+                and len(rec_at) >= 10
+                and date.fromisoformat(rec_at[:10]) > kn_d
+            ):
+                continue
+            if node.event_start:
+                st = date.fromisoformat(node.event_start[:10])
+                en = date.fromisoformat(node.event_end[:10]) if node.event_end else None
+                if st <= ev_d and (en is None or ev_d <= en):
+                    active_nodes.append(node)
+
+        active_ids = {n.node_id for n in active_nodes}
+        valid_edges: list[GraphEdge] = []
+        for edge in self.get_edges(patient_id):
+            if (
+                kn_d is not None
+                and edge.recorded_at
+                and len(edge.recorded_at) >= 10
+                and date.fromisoformat(edge.recorded_at[:10]) > kn_d
+            ):
+                continue
+            if edge.valid_from and date.fromisoformat(edge.valid_from[:10]) > ev_d:
+                continue
+            if edge.valid_until and date.fromisoformat(edge.valid_until[:10]) < ev_d:
+                continue
+            if edge.source_node_id in active_ids or edge.target_node_id in active_ids:
+                valid_edges.append(edge)
+
+        return {
+            "patient_id": patient_id,
+            "event_date": event_date[:10],
+            "knowledge_date": knowledge_date[:10] if knowledge_date else None,
+            "active_nodes": [n.model_dump() for n in active_nodes],
+            "valid_edges": [e.model_dump() for e in valid_edges],
+        }
+
+    def personalized_pagerank_retrieve(
+        self,
+        patient_id: str,
+        query: str,
+        *,
+        top_k: int = 8,
+        alpha: float = 0.85,
+    ) -> list[GraphRetrievalHit]:
+        """Associative multi-hop clinical retrieval using Personalized PageRank over the patient KG."""
+        import re
+
+        g = self._g(patient_id)
+        if g.number_of_nodes() == 0:
+            return []
+        q_tokens = {tok for tok in re.findall(r"[a-z0-9][a-z0-9._-]{1,}", query.lower()) if len(tok) >= 2}
+        if not q_tokens:
+            return []
+
+        seed_weights: dict[str, float] = {}
+        for nid in g.nodes:
+            node = self._nodes.get((patient_id, nid))
+            if node is None:
+                continue
+            haystack = " ".join(
+                [
+                    node.label,
+                    node.node_type,
+                    str(node.properties.get("stop_reason") or ""),
+                    " ".join(str(x) for x in (node.properties.get("ingredients") or [])),
+                ]
+            ).lower()
+            node_tokens = set(re.findall(r"[a-z0-9][a-z0-9._-]{1,}", haystack))
+            overlap = len(q_tokens & node_tokens)
+            # Also match substring hits for compound Indian brand names (e.g. "glycomet" in "glycomet-gp")
+            if overlap == 0 and any(qt in haystack for qt in q_tokens if len(qt) >= 4):
+                overlap = 1
+            if overlap > 0:
+                seed_weights[nid] = float(overlap)
+
+        if not seed_weights:
+            return []
+
+        undir = nx.Graph()
+        undir.add_nodes_from(g.nodes)
+        for u, v, data in g.edges(data=True):
+            # Weight deterministic factual links higher than hypothesis links
+            w = 0.65 if data.get("is_hypothesis") else 1.0
+            if undir.has_edge(u, v):
+                undir[u][v]["weight"] = max(undir[u][v]["weight"], w)
+            else:
+                undir.add_edge(u, v, weight=w)
+
+        # Pure-Python power-iteration Personalized PageRank (zero scipy dependency)
+        nodes_list = list(undir.nodes)
+        seed_sum = sum(seed_weights.values())
+        personalization = {n: seed_weights.get(n, 0.0) / seed_sum for n in nodes_list}
+        out_weight = {
+            u: sum(float(undir[u][v].get("weight", 1.0)) for v in undir.neighbors(u))
+            for u in nodes_list
+        }
+        ppr = dict(personalization)
+        for _ in range(40):
+            prev = ppr
+            dangling = sum(prev[u] for u in nodes_list if out_weight[u] == 0.0)
+            nxt: dict[str, float] = {}
+            for n in nodes_list:
+                nxt[n] = (1.0 - alpha) * personalization[n] + alpha * dangling * personalization[n]
+            for u in nodes_list:
+                ow = out_weight[u]
+                if ow > 0.0:
+                    share = alpha * prev[u] / ow
+                    for v in undir.neighbors(u):
+                        nxt[v] += share * float(undir[u][v].get("weight", 1.0))
+            diff = sum(abs(nxt[n] - prev[n]) for n in nodes_list)
+            ppr = nxt
+            if diff < 1e-6:
+                break
+        # Compute minimum hop distance from any seed node
+        min_hops: dict[str, int] = {}
+        for seed in seed_weights:
+            for target, dist in nx.single_source_shortest_path_length(undir, seed, cutoff=3).items():
+                if target not in min_hops or dist < min_hops[target]:
+                    min_hops[target] = dist
+
+        ranked: list[GraphRetrievalHit] = []
+        for nid, score in sorted(ppr.items(), key=lambda x: x[1], reverse=True):
+            node = self._nodes.get((patient_id, nid))
+            if node is None or node.node_type == "ActiveIngredient":
+                continue
+            ranked.append(
+                GraphRetrievalHit(
+                    node_id=node.node_id,
+                    fhir_ref=node.fhir_ref,
+                    node_type=node.node_type,
+                    label=node.label,
+                    ppr_score=round(float(score), 6),
+                    hop_from_seed=min_hops.get(nid),
+                )
+            )
+            if len(ranked) >= top_k:
+                break
+        return ranked

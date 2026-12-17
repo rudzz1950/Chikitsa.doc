@@ -85,7 +85,8 @@ jobs:
             tests/test_import_proof.py \
             tests/integration/test_live_postgres_ai_bridge.py \
             tests/integration/test_p09_and_a06.py \
-            tests/integration/test_a18_ocr_and_worker_queue.py
+            tests/integration/test_a18_ocr_and_worker_queue.py \
+            tests/unit/test_bitemporal_kg_ppr_analytics_and_mcp.py
 
   frontend-build-and-smoke:
     runs-on: ubuntu-latest

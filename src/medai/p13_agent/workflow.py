@@ -14,6 +14,10 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
+from medai.p13_agent.assertion_nlp import (
+    detect_polarity_contradiction,
+    has_affirmed_patient_mention,
+)
 from medai.p13_agent.checkpointer import AgentTurnCheckpoint, PersistentThreadStore
 from medai.p13_agent.tools import ClinicalToolkit
 
@@ -69,12 +73,49 @@ class ClinicalBriefResponse(BaseModel):
     tool_calls_made: int
 
 
+_EMERGENCY_PHRASES: tuple[str, ...] = (
+    "chest pain",
+    "crushing chest",
+    "coughing blood",
+    "hemoptysis",
+    "blood in sputum",
+    "anaphylaxis",
+    "throat swelling",
+    "unable to breathe",
+    "severe shortness of breath",
+    "unconscious",
+)
+
+_POLARITY_CHECK_TERMS: tuple[str, ...] = (
+    "chest pain",
+    "dry cough",
+    "cough",
+    "shortness of breath",
+    "dyspnea",
+    "fever",
+    "penicillin",
+    "allergy",
+    "asthma",
+    "diabetes",
+    "hypertension",
+    "bleeding",
+    "dizziness",
+    "headache",
+)
+
+
 def classify_intent_and_emergency(query: str, wearable_spo2_min: float | None = None) -> tuple[str, bool, str | None]:
-    """P13-09: Deterministic urgent red-flag triage executed BEFORE routine reasoning."""
-    for pat in _EMERGENCY_PATTERNS:
-        m = pat.search(query)
-        if m:
-            return "emergency_escalation", True, f"Red-flag symptom detected in query: '{m.group(0)}'"
+    """P13-09: Deterministic urgent red-flag triage with negation/family/conditional scoping."""
+    affirmed_red_flags = has_affirmed_patient_mention(query, _EMERGENCY_PHRASES)
+    if affirmed_red_flags:
+        return (
+            "emergency_escalation",
+            True,
+            f"Red-flag symptom detected in query: '{affirmed_red_flags[0]}'",
+        )
+    m_spo2 = _EMERGENCY_PATTERNS[2].search(query)
+    if m_spo2:
+        return "emergency_escalation", True, f"Red-flag symptom detected in query: '{m_spo2.group(0)}'"
     if wearable_spo2_min is not None and wearable_spo2_min < 92.0:
         return "emergency_escalation", True, f"Urgent wearable SpO2 reading below 92% ({wearable_spo2_min}%)."
 
@@ -445,6 +486,16 @@ class ClinicalAgentRunner:
             # 3. Stopped medication contradiction check
             if "stopped" in ev_lower and "currently active" in line.lower() and "stopped" not in line.lower():
                 tag = f"contradicted_stopped_med:{line_cites[0]}"
+                if tag not in unsupported:
+                    unsupported.append(tag)
+                contradicted_lines.add(idx)
+
+            # 4. Semantic assertion polarity & family-experiencer contradiction check
+            polarity_issues = detect_polarity_contradiction(
+                line, combined_evidence, list(_POLARITY_CHECK_TERMS)
+            )
+            if polarity_issues:
+                tag = f"polarity_contradiction:{line_cites[0]}"
                 if tag not in unsupported:
                     unsupported.append(tag)
                 contradicted_lines.add(idx)

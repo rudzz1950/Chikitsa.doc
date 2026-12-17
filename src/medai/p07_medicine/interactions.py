@@ -146,6 +146,7 @@ def check_reviewed_interactions(
     inns: set[str] = set()
     atcs: set[str] = set()
     med_by_atc_prefix: dict[str, list[str]] = defaultdict(list)
+    brands_by_inn: dict[str, list[str]] = defaultdict(list)
 
     for med in active_medications:
         if med.status != "active":
@@ -154,7 +155,9 @@ def check_reviewed_interactions(
             catalog, med.catalog_id, med.catalog_version, med.ingredient_inns, med.atc_codes
         )
         for inn, _, atc in ings:
-            inns.add(inn.lower())
+            inn_low = inn.lower()
+            inns.add(inn_low)
+            brands_by_inn[inn_low].append(med.brand_or_name)
             if atc:
                 atcs.add(atc.upper())
                 med_by_atc_prefix[atc.upper()[:5]].append(med.brand_or_name)
@@ -249,6 +252,20 @@ def check_reviewed_interactions(
                 ),
                 involved_items=med_by_atc_prefix.get("C09AA", ["ACE inhibitor"]) + ["Reported cough"],
                 reference_source="openFDA Enalapril Maleate Label — Adverse Reactions (Cough)",
+            )
+        )
+
+    # 5. Expanded pharmacological class & INN DDI matrix (Triple Whammy, QT, CYP, Serotonin, etc.)
+    from medai.p07_medicine.ddi_matrix import evaluate_ddi_matrix
+
+    for ddi in evaluate_ddi_matrix(inns, brands_by_inn):
+        findings.append(
+            ClinicalInteractionFinding(
+                interaction_type="drug_drug",
+                severity="high" if ddi["severity"] == "high" else "moderate",
+                summary=str(ddi["summary"]),
+                involved_items=list(ddi["involved_items"]),  # type: ignore[arg-type]
+                reference_source=str(ddi["reference_source"]),
             )
         )
 

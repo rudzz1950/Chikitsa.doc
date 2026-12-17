@@ -24,21 +24,26 @@ class RankedChunk(BaseModel):
     final_score: float
     dense_rank: int | None = None
     bm25_rank: int | None = None
+    graph_rank: int | None = None
 
 
 def reciprocal_rank_fusion(
     dense_hits: list[VectorSearchHit],
     bm25_hits: list[Bm25Hit],
     *,
+    graph_source_ranks: dict[str, int] | None = None,
+    graph_chunks_by_source: dict[str, ClinicalChunk] | None = None,
     k: int = 60,
     dense_weight: float = 1.0,
     bm25_weight: float = 1.0,
+    graph_weight: float = 0.85,
 ) -> list[RankedChunk]:
-    """Combine independent dense & BM25 ranked lists via Reciprocal Rank Fusion (RRF)."""
+    """Combine dense, BM25, and optional Personalized-PageRank KG ranked lists via RRF."""
     by_id: dict[str, ClinicalChunk] = {}
     scores: dict[str, float] = {}
     dense_ranks: dict[str, int] = {}
     bm25_ranks: dict[str, int] = {}
+    graph_ranks: dict[str, int] = {}
 
     for h in dense_hits:
         cid = h.chunk.chunk_id
@@ -52,6 +57,22 @@ def reciprocal_rank_fusion(
         bm25_ranks[cid] = h.rank
         scores[cid] = scores.get(cid, 0.0) + bm25_weight / (k + h.rank)
 
+    if graph_source_ranks:
+        # Boost chunks whose source_id was surfaced via multi-hop Personalized PageRank
+        for cid, chunk in list(by_id.items()):
+            grank = graph_source_ranks.get(chunk.source_id)
+            if grank is not None:
+                graph_ranks[cid] = grank
+                scores[cid] = scores.get(cid, 0.0) + graph_weight / (k + grank)
+        if graph_chunks_by_source:
+            for sid, grank in graph_source_ranks.items():
+                ch = graph_chunks_by_source.get(sid)
+                if ch is not None and ch.chunk_id not in graph_ranks:
+                    cid = ch.chunk_id
+                    by_id[cid] = ch
+                    graph_ranks[cid] = grank
+                    scores[cid] = scores.get(cid, 0.0) + graph_weight / (k + grank)
+
     ordered = sorted(scores.items(), key=lambda x: x[1], reverse=True)
     return [
         RankedChunk(
@@ -61,6 +82,7 @@ def reciprocal_rank_fusion(
             final_score=round(sc, 6),
             dense_rank=dense_ranks.get(cid),
             bm25_rank=bm25_ranks.get(cid),
+            graph_rank=graph_ranks.get(cid),
         )
         for cid, sc in ordered
     ]

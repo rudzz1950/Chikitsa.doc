@@ -235,7 +235,7 @@ def _hydrate_patient_from_rls_conn(
     )
 
     rag = HybridMedicalRAG()
-    mem = ContextualMemoryManager()
+    mem = ContextualMemoryManager(rag=rag)
     mem.set_demographics(pid, demographics)
     mem.set_feed_freshness(
         pid,
@@ -278,7 +278,7 @@ def _hydrate_patient_from_rls_conn(
             cr["embedding_model_id"] == rag.embedder.model_id and cr["embedding_arr"] is not None
             for cr in persisted_chunk_rows
         ):
-            reused_rag = HybridMedicalRAG(embedder=rag.embedder, reranker=rag.reranker)
+            reused_rag = HybridMedicalRAG(embedder=rag.embedder, reranker=rag.reranker, kg=mem.kg)
             chunks_loaded: list[ClinicalChunk] = []
             vecs_loaded: dict[str, list[float]] = {}
             for cr in persisted_chunk_rows:
@@ -538,6 +538,15 @@ def install(api: Any, auth: Any) -> None:
             for lt in ips.lab_trajectories:
                 if latest_egfr is None and "egfr" in lt.test_name.lower() and lt.values:
                     latest_egfr = float(lt.values[-1][1])
+            # Auto-derive CKD-EPI 2021 eGFR from Serum Creatinine + demographics when eGFR lab is absent
+            if latest_egfr is None:
+                from medai.p11_memory.analytics import analyze_clinical_trajectories
+
+                ana = analyze_clinical_trajectories(mem, pid)
+                for sc in ana.derived_scores:
+                    if sc.calculator_id == "egfr_ckd_epi_2021" and sc.value is not None:
+                        latest_egfr = float(sc.value)
+                        break
             for rec in mem.get_timeline(pid):
                 if rec.record_type == "Symptom" and rec.label not in combined_symptoms:
                     combined_symptoms.append(rec.label)
@@ -732,3 +741,144 @@ def install(api: Any, auth: Any) -> None:
             "fhir_observations_persisted": persisted,
             "anomalies": [a.model_dump(mode="json") for a in anomalies],
         }
+
+    # --- Clinical Calculators, Trajectory Deterioration Analytics, Pre-Visit Prep & Scoped MCP ---
+    @api.get("/v1/patients/{pid}/analytics")
+    def get_clinical_analytics(pid: str, owner=auth) -> dict[str, Any]:
+        from medai.p11_memory.analytics import analyze_clinical_trajectories
+
+        conn, _ = owner
+        check(conn, pid)
+        require_scope(conn, pid, "timeline:read")
+        mem, _, _ = _hydrate_patient_from_rls_conn(conn, pid, persist_projections=False)
+        report = analyze_clinical_trajectories(mem, pid)
+        require_scope(conn, pid, "timeline:read")
+        audit(conn, pid, "read-analytics")
+        return report.model_dump(mode="json")
+
+    @api.get("/v1/patients/{pid}/pre-visit-prep")
+    def get_pre_visit_prep(pid: str, owner=auth) -> dict[str, Any]:
+        from medai.p11_memory.analytics import build_pre_visit_prep
+
+        conn, _ = owner
+        check(conn, pid)
+        require_scope(conn, pid, "brief:read")
+        mem, _, _ = _hydrate_patient_from_rls_conn(conn, pid, persist_projections=False)
+        prep = build_pre_visit_prep(mem, _CATALOG, pid)
+        require_scope(conn, pid, "brief:read")
+        audit(conn, pid, "read-pre-visit-prep")
+        return prep.model_dump(mode="json")
+
+    @api.post("/v1/patients/{pid}/calculators")
+    def run_clinical_calculators(pid: str, body: dict[str, Any] | None = None, owner=auth) -> dict[str, Any]:
+        from medai.p07_medicine.clinical_calculators import (
+            calc_anion_gap,
+            calc_bmi_and_bsa,
+            calc_cha2ds2_vasc,
+            calc_cockcroft_gault_crcl,
+            calc_corrected_calcium,
+            calc_curb65,
+            calc_eag_from_hba1c,
+            calc_egfr_ckd_epi_2021,
+            calc_has_bled,
+            calc_map,
+        )
+        from medai.p11_memory.analytics import _compute_age_years
+
+        conn, _ = owner
+        check(conn, pid)
+        require_scope(conn, pid, "timeline:read")
+        mem, _, _ = _hydrate_patient_from_rls_conn(conn, pid, persist_projections=False)
+        ips = mem.get_ips(pid)
+        demo = mem._demographics.get(pid, {})
+        overrides = body or {}
+
+        age = overrides.get("age_years")
+        if age is None:
+            age = _compute_age_years(demo.get("birthDate") or demo.get("birth_date"))
+        sex = overrides.get("sex") or demo.get("gender") or demo.get("sex")
+        creat = overrides.get("serum_creatinine_mg_dl")
+        hba1c = overrides.get("hba1c_pct")
+        for lt in ips.lab_trajectories:
+            tl = lt.test_name.lower()
+            if creat is None and "creatinine" in tl and "egfr" not in tl and lt.values:
+                creat = float(lt.values[-1][1])
+            if hba1c is None and "hba1c" in tl and lt.values:
+                hba1c = float(lt.values[-1][1])
+
+        cond_text = " ".join(c.display.lower() for c in ips.active_conditions)
+        results = [
+            calc_egfr_ckd_epi_2021(serum_creatinine_mg_dl=creat, age_years=age, sex=sex),
+            calc_cockcroft_gault_crcl(
+                serum_creatinine_mg_dl=creat,
+                age_years=age,
+                weight_kg=overrides.get("weight_kg"),
+                sex=sex,
+            ),
+            *calc_bmi_and_bsa(weight_kg=overrides.get("weight_kg"), height_cm=overrides.get("height_cm")),
+            calc_eag_from_hba1c(hba1c_pct=hba1c),
+            calc_map(systolic_mmhg=overrides.get("systolic_mmhg"), diastolic_mmhg=overrides.get("diastolic_mmhg")),
+            calc_anion_gap(
+                sodium_meq_l=overrides.get("sodium_meq_l"),
+                chloride_meq_l=overrides.get("chloride_meq_l"),
+                bicarbonate_meq_l=overrides.get("bicarbonate_meq_l"),
+                albumin_g_dl=overrides.get("albumin_g_dl"),
+            ),
+            calc_corrected_calcium(
+                total_calcium_mg_dl=overrides.get("total_calcium_mg_dl"),
+                albumin_g_dl=overrides.get("albumin_g_dl"),
+            ),
+            calc_cha2ds2_vasc(
+                age_years=age,
+                sex=sex,
+                congestive_heart_failure=bool(overrides.get("congestive_heart_failure", "heart failure" in cond_text)),
+                hypertension=bool(overrides.get("hypertension", "hypertension" in cond_text)),
+                diabetes=bool(overrides.get("diabetes", "diabetes" in cond_text)),
+                stroke_tia_thromboembolism=bool(overrides.get("stroke_tia_thromboembolism", "stroke" in cond_text)),
+                vascular_disease=bool(overrides.get("vascular_disease", "coronary" in cond_text or "vascular" in cond_text)),
+            ),
+            calc_has_bled(
+                uncontrolled_hypertension=bool(overrides.get("uncontrolled_hypertension", False)),
+                abnormal_renal_function=bool(overrides.get("abnormal_renal_function", "kidney" in cond_text or "ckd" in cond_text)),
+                abnormal_liver_function=bool(overrides.get("abnormal_liver_function", "cirrhosis" in cond_text)),
+                prior_stroke=bool(overrides.get("prior_stroke", "stroke" in cond_text)),
+                bleeding_history=bool(overrides.get("bleeding_history", False)),
+                labile_inr=bool(overrides.get("labile_inr", False)),
+                age_years=age,
+                bleeding_predisposing_drugs=bool(overrides.get("bleeding_predisposing_drugs", False)),
+                alcohol_use=bool(overrides.get("alcohol_use", False)),
+            ),
+            calc_curb65(
+                confusion=bool(overrides.get("confusion", False)),
+                bun_mg_dl=overrides.get("bun_mg_dl"),
+                respiratory_rate=overrides.get("respiratory_rate"),
+                systolic_mmhg=overrides.get("systolic_mmhg"),
+                diastolic_mmhg=overrides.get("diastolic_mmhg"),
+                age_years=age,
+            ),
+        ]
+        require_scope(conn, pid, "timeline:read")
+        audit(conn, pid, "read-calculators")
+        return {"patient_id": pid, "calculators": [r.model_dump(mode="json") for r in results]}
+
+    @api.post("/v1/patients/{pid}/mcp")
+    def handle_clinical_mcp(pid: str, body: dict[str, Any], owner=auth) -> dict[str, Any]:
+        """Authenticated read-only Clinical MCP JSON-RPC 2.0 endpoint bound to PostgreSQL RLS."""
+        from medai.mcp_server import ClinicalMcpServer, McpJsonRpcRequest
+
+        conn, viewer = owner
+        check(conn, pid)
+        require_scope(conn, pid, "brief:read")
+        req = McpJsonRpcRequest.model_validate(body)
+        mem, rag, _ = _hydrate_patient_from_rls_conn(conn, pid, persist_projections=False)
+        tk = ClinicalToolkit(
+            ServerBoundScope(patient_id=pid, authorized_patient_ids={pid}, actor_id=viewer["id"]),
+            memory=mem,
+            rag=rag,
+            catalog=_CATALOG,
+        )
+        server = ClinicalMcpServer(tk, catalog=_CATALOG)
+        response = server.handle_request(req)
+        require_scope(conn, pid, "brief:read")
+        audit(conn, pid, "read-mcp", method=req.method, tool=req.params.get("name"))
+        return response

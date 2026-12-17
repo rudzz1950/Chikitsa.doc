@@ -58,7 +58,7 @@ def test_langchain_tools_enforce_server_bound_scope() -> None:
         rag=rag,
     )
     lc_tools = build_langchain_tools(tk)
-    assert len(lc_tools) == 13
+    assert len(lc_tools) == 15
     # Ensure NO tool exposes `patient_id` as an LLM-controllable argument!
     for tool in lc_tools:
         assert "patient_id" not in tool.args

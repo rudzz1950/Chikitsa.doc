@@ -140,7 +140,7 @@ sequenceDiagram
 ```
 
 ### Key Safety Guarantees in Ingestion
-- **Zero silent drops on partial documents:** When a document mixes clean rows and smudged/illegible rows (e.g., `Glycomet-GP ??? BD`), recognized rows remain structured while missed clinical lines are preserved as low-confidence `Unclassified` candidates (`confidence <= 0.45`) for LLM escalation or human review.
+- **Zero silent drops & multi-column table parsing:** Detects 2-column pathology/biochemistry layouts with horizontal gutter separation so adjacent columns never scramble values. When a document mixes clean rows and smudged/illegible rows (e.g., `Glycomet-GP ??? BD`), recognized rows remain structured while missed clinical lines are preserved as low-confidence `Unclassified` candidates (`confidence <= 0.45`) for LLM escalation or human review.
 - **Multilingual Indian support:** Devanagari numerals (`०-९`), Hindi date headers (`दिनांक`, `तारीख`), medication forms (`गोली`, `कैप्सूल`, `सिरप`), and common analytes (`हीमोग्लोबिन`, `ग्लूकोज`, `क्रिएटिनिन`) are normalized while keeping `raw_text` verbatim and flagging `verify multilingual extraction` (`confidence <= 0.78`).
 - **Mandatory human approval:** Low-confidence candidates (`< 0.80`) or prescriptions missing `strength` return **HTTP 422** if blindly accepted without human correction or rejection. Measured observations require numeric-only corrections with matching UCUM units.
 
@@ -150,14 +150,14 @@ sequenceDiagram
 
 1. **Layer 1 — Structured Clinical Facts & Safety-Priority IPS (`src/medai/p11_memory/ips.py`):**
    - Compiles a compact, versioned FHIR International Patient Summary (`<= 1,100` tokens) with content-hash-gated versioning (`clinical.ips_snapshots`), `feed_freshness` metadata, and safety-priority overflow protection — **all allergies, active medications, stopped-with-reason medications, conflicts, and unconfirmed purchases are never dropped** under token limits.
-2. **Layer 2 — Tenant-Scoped Hybrid Retrieval (`src/medai/p09_embeddings/`, `src/medai/p10_rag/`):**
+2. **Layer 2 — Tenant-Scoped 3-Channel Hybrid Retrieval (`src/medai/p09_embeddings/`, `src/medai/p10_rag/`):**
    - Section-aware clinical chunks store `patient_id`, `source_id`, `source_version`, `visit_date`, `char_start`/`char_end`, `verification_state`, and `embedding_model_id`.
    - Pre-filters strictly by `patient_id` before scoring (0.0% cross-patient leakage).
-   - Combines **dense vector retrieval** (768d Postgres-persisted vectors + ONNX `BAAI/bge-small-en-v1.5`), **per-patient cached BM25** (`BM25Okapi` with automatic invalidation on upsert/delete), **Reciprocal Rank Fusion (RRF)**, **ONNX cross-encoder reranking** (`Xenova/ms-marco-MiniLM-L-6-v2`), and **gentle temporal weighting** that retains older high-relevance events (e.g., 2022 drug discontinuation).
+   - Combines **dense vector retrieval** (768d Postgres-persisted vectors + ONNX `BAAI/bge-small-en-v1.5`), **per-patient cached BM25** (`BM25Okapi` with automatic invalidation on upsert/delete), **Personalized PageRank over the patient Knowledge Graph** (`nx.pagerank` multi-hop associative recall), **Reciprocal Rank Fusion (RRF)**, **ONNX cross-encoder reranking** (`Xenova/ms-marco-MiniLM-L-6-v2`), and **gentle temporal weighting** that retains older high-relevance events (e.g., 2022 drug discontinuation).
 3. **Layer 3 — Isolated External Clinical Knowledge (`clinical.knowledge_chunks`):**
    - Architecturally has **no `patient_id` column**; holds versioned external clinical guidelines and drug monographs separated from patient data.
-4. **Temporal Knowledge Graph (`src/medai/p11_memory/knowledge_graph.py`):**
-   - Persists dated `kg_nodes` and evidence-backed `kg_edges` (`HAS_CONDITION`, `PRESCRIBED`, `STOPPED_DUE_TO`, `REPORTED_SYMPTOM`, `LAB_MEASUREMENT`, `PURCHASED`, `RECURRING_PATTERN`), supporting multi-hop and point-in-time historical queries.
+4. **Bi-Temporal Knowledge Graph & Clinical Trajectory Analytics (`src/medai/p11_memory/graph.py`, `analytics.py`):**
+   - Persists dated `kg_nodes` and bi-temporal `kg_edges` (`valid_from`, `valid_until`, `recorded_at`, `superseded_by`), supporting point-in-time (`query_bitemporal`), multi-hop associative traversal, and deterministic deterioration alerts (**KDIGO AKI** creatinine rise `>= 0.3 mg/dL` in 48h or `>= 1.5x`, rapid eGFR decline `> 5 mL/min/1.73m²/yr`, worsening HbA1c, and evidence-cited **Pre-Visit Consultation Prep**).
 
 ---
 
@@ -174,9 +174,9 @@ stateDiagram-v2
     verify_citations --> [*]: Strip unsupported IDs, wrong dates,<br/>dose/purchase contradictions; abstain if unverified
 ```
 
-### 13 Server-Bound LangChain Tools (`src/medai/p13_agent/tools.py`)
+### 15 Server-Bound LangChain Tools & Clinical Assertion Scoping (`src/medai/p13_agent/`)
 
-Every tool binds `patient_id` from the authenticated server session (`ServerBoundScope`) — **`patient_id` never appears in any LLM tool schema or argument**:
+Every tool binds `patient_id` from the authenticated server session (`ServerBoundScope`) — **`patient_id` never appears in any LLM tool schema or argument**. Clinical assertion scoping (`assertion_nlp.py`) classifies negation (*"denies chest pain"*), uncertainty (*"possible"*), conditional advice (*"return if chest pain occurs"*), and family history (*"father had MI"*) so triage never false-escalates and citation verification catches semantic polarity contradictions:
 
 | Tool | Scope & Function |
 |---|---|
@@ -192,7 +192,9 @@ Every tool binds `patient_id` from the authenticated server session (`ServerBoun
 | `get_historical_symptoms` | Searches dated symptom entries and recurring episode clusters. |
 | `search_patient_notes` | Runs scoped Hybrid RAG over authorized patient chunks only. |
 | `search_clinical_knowledge` | Queries isolated Layer-3 external clinical references (zero patient data). |
-| `verify_clinical_evidence` | Verifies cited `record_id`, `event_date`, revision, numeric doses, and purchase-vs-use claims. |
+| `verify_clinical_evidence` | Verifies cited `record_id`, `event_date`, revision, numeric doses, polarity, and purchase-vs-use claims. |
+| `compute_clinical_scores` | Computes deterministic scores (CKD-EPI 2021 eGFR, HbA1c eAG) from verified patient records. |
+| `get_clinical_trajectory_alerts` | Detects KDIGO AKI, rapid eGFR decline, and glycemic deterioration trends from dated labs. |
 
 ---
 
@@ -205,7 +207,8 @@ Every tool binds `patient_id` from the authenticated server session (`ServerBoun
   - **Duplicate active ingredient detection** across distinct Indian brands and FDCs (separating concurrent active use from unconfirmed purchase overlap).
   - **Cumulative daily Paracetamol limit** (`> 3,000 mg/day` across standalone & FDC products).
   - **Renal / eGFR safety alerts:** Metformin caution (`eGFR < 45`) / contraindication (`eGFR < 30`) and NSAID avoidance in CKD.
-  - **High-risk interaction rules:** Dual RAAS blockade (ACEi + ARB), Anticoagulant + NSAID bleeding risk, and allergy/adverse-effect cross-checks (e.g., ACE-inhibitor cough).
+  - **Auto-derived CKD-EPI 2021 eGFR & Clinical Calculators (`clinical_calculators.py`):** 10 deterministic, peer-reviewed calculators (**CKD-EPI 2021 eGFR**, **Cockcroft-Gault CrCl**, **BMI/Mosteller BSA**, **HbA1c ↔ eAG**, **MAP**, **Albumin-Corrected Anion Gap**, **Corrected Calcium**, **CHA₂DS₂-VASc**, **HAS-BLED**, **CURB-65**). When explicit eGFR is absent, safety checks auto-compute CKD-EPI 2021 eGFR from Serum Creatinine + demographics.
+  - **Expanded Pharmacological DDI Matrix (`ddi_matrix.py`):** 30+ high-impact clinical interaction & contraindication rules including **Triple Whammy AKI** (RAAS blocker + NSAID + diuretic), **Nitrate + PDE5 inhibitor** contraindication, **Clopidogrel + Omeprazole** CYP2C19 inhibition, **CYP3A4 statin myopathy**, **dual QT prolongation**, **serotonin syndrome**, **Dual RAAS blockade**, **anticoagulant + NSAID/antiplatelet bleeding**, **lithium/methotrexate/digoxin toxicity**, and **levothyroxine/fluoroquinolone cation chelation**.
 - **Zero-PHI Terminology Service (`src/medai/p07_medicine/terminology_service.py`):** Controlled-vocabulary cached lookups against public **NLM RxNav**, **NLM LOINC**, **NLM ICD-10-CM**, and **openFDA** APIs (no patient identifiers ever leave the host).
 
 ---
@@ -217,11 +220,12 @@ Every tool binds `patient_id` from the authenticated server session (`ServerBoun
 - **EMPI Record Linking (`backend/empi.py`):** Scores fuzzy/multilingual names, birth dates, historical contacts, and addresses into `quarantined` review candidates (`56/60` recall, `0` false auto-merges on 1,200 held-out pairs). Unlinking (`action = "unlink"`) atomically disables issuer import grants, soft-removes linked records, and purges `patient_chunks`, `ips_snapshots`, and `kg_*`.
 - **Signed External Imports (`backend/import_proof.py`):** Production deliveries require Ed25519 signatures (`MEDAI_ISSUER_PUBLIC_KEYS`), 5-minute timestamp window (`±30s` skew), and single-use UUID nonces persisted in `clinical.import_receipts`.
 - **Encrypted Backup, Restore & Reconciliation (`backend/backup.py`, `backend/reconcile.py`):** Streams authenticated, sequence-checked Fernet `.medai` archives (separate `BACKUP_ENCRYPTION_KEY` from `MEDAI_VAULT_ENCRYPTION_KEY`), excluding live sessions and temporary challenges. `backend.reconcile` audits missing, corrupt, and unclaimed vault objects read-only without automatic deletion.
-- **PHI Log Redaction & Production Fail-Closed (`backend/runtime.py`):** Redacts bearer tokens, phones, emails, `PAT-*` IDs, and ABHA IDs from logs/errors, and refuses to start in `APP_ENV=production` if placeholder `CHANGE_ME` secrets, non-TLS MinIO, or missing scanner/role dependencies are detected.
+- **Indian & Clinical PHI De-Identification (`src/medai/p14_security/phi_deid.py`) & Production Fail-Closed (`backend/runtime.py`):** Deterministically redacts bearer tokens, ABHA IDs, Aadhaar numbers, Indian PANs, phone numbers, emails, labeled patient/clinician names, MRNs/UIDs, DOBs, and PIN codes from logs and exports, and refuses to start in `APP_ENV=production` if placeholder `CHANGE_ME` secrets, non-TLS MinIO, or missing scanner/role dependencies are detected.
+- **Authenticated Clinical MCP Server (`src/medai/mcp_server.py`):** Exposes read-only JSON-RPC 2.0 Model Context Protocol (`initialize`, `tools/list`, `tools/call`) via `POST /v1/patients/{pid}/mcp`, strictly bound to the caller's PostgreSQL `FORCE RLS` session and rejecting any client-supplied `patient_id`.
 
 ---
 
-## 8. REST API Reference (57 Endpoints)
+## 8. REST API Reference (61 Endpoints)
 
 | Domain | Endpoints |
 |---|---|
@@ -230,7 +234,7 @@ Every tool binds `patient_id` from the authenticated server session (`ServerBoun
 | **Authority, Grants & Consultations** (`backend/authority.py`, `ai_bridge.py`) | `POST /v1/authority`, `GET /v1/authority`, `DELETE /v1/grants/{pid}`, `POST /v1/consultations`, `GET /v1/consultations/{grant_id}`, `POST /v1/consultations/{grant_id}/brief`, `DELETE /v1/consultations/{grant_id}`, `GET /v1/consent` |
 | **Clinical Records, Timeline & EMPI** (`backend/records.py`, `authority.py`) | `GET /v1/patients/{pid}/timeline`, `POST/GET/PUT/DELETE /v1/patients/{pid}/records`, `PATCH /v1/patients/{pid}/records/observation`, `GET/PUT /v1/patients/{pid}/details`, `POST/GET /v1/patients/{pid}/sources`, `POST /v1/patients/{pid}/sources/review`, `POST /v1/imports/consent`, `POST /v1/imports` |
 | **Document Ingestion & Review** (`backend/documents.py`) | `POST /v1/patients/{pid}/documents`, `GET /v1/jobs/{jid}`, `POST /v1/jobs/{jid}/retry`, `GET /v1/jobs/{jid}/original`, `DELETE /v1/jobs/{jid}`, `POST /v1/jobs/{jid}/review`, `GET /review` |
-| **AI Memory, Hybrid RAG, Briefs & Medicine** (`backend/ai_bridge.py`) | `GET /v1/patients/{pid}/ips`, `POST /v1/patients/{pid}/search/hybrid`, `POST /v1/patients/{pid}/briefs`, `POST /v1/medicine/resolve`, `POST /v1/patients/{pid}/safety-check` |
+| **AI Memory, Hybrid RAG, Briefs, Analytics, Calculators & MCP** (`backend/ai_bridge.py`) | `GET /v1/patients/{pid}/ips`, `POST /v1/patients/{pid}/search/hybrid`, `POST /v1/patients/{pid}/briefs`, `POST /v1/medicine/resolve`, `POST /v1/patients/{pid}/safety-check`, `POST /v1/patients/{pid}/calculators`, `GET /v1/patients/{pid}/analytics`, `GET /v1/patients/{pid}/pre-visit-prep`, `POST /v1/patients/{pid}/mcp` |
 | **ABDM HIU, HPR & Wearables** (`backend/ai_bridge.py`) | `POST /v1/patients/{pid}/abdm/consent-requests`, `GET /v1/patients/{pid}/abdm/consents`, `POST /v1/patients/{pid}/abdm/consents/{consent_id}/grant`, `POST /v1/patients/{pid}/abdm/consents/{consent_id}/revoke`, `POST /v1/patients/{pid}/abdm/ingest-bundle`, `GET /v1/abdm/hpr/verify/{practitioner_id}`, `POST /v1/patients/{pid}/wearables/import` |
 
 ---
@@ -283,7 +287,7 @@ See [`deploy/.env.prod.example`](deploy/.env.prod.example) for the complete prod
 | Suite | Scope | Verified Result |
 |---|---|---|
 | **GitHub Actions CI** (`.github/workflows/ci.yml`) | `python-unit-and-eval-gates`, `postgres-rls-and-bridge-integration` (`pgvector` + ClamAV), `frontend-build-and-smoke` (`DEMO=false`) | **3 / 3 jobs green** |
-| **Full Python Suite (Live PostgreSQL 16 + `pgvector`)** | Unit, evals, identity, authority, workflows, import proof, AI bridge, `P09-05`, `A06`, `A16`, `A18` | **99 passed, 0 failed, 0 skipped** |
+| **Full Python Suite (Live PostgreSQL 16 + `pgvector`)** | Unit, evals, identity, authority, workflows, import proof, AI bridge, calculators, DDI, assertion NLP, bi-temporal KG/PPR, analytics, MCP, `P09-05`, `A06`, `A16`, `A18` | **110 passed, 0 failed, 0 skipped** |
 | **Isolated Loopback Drill** (`deploy.scripts.isolated_drill`) | Ephemeral `pgvector` DB, encrypted MinIO, Redis relay, restricted Celery restart, review & native vector index | **13 passed + E2E PASS** |
 | **Ruff Lint & Next.js Strict Build** | `ruff check src backend tests deploy/scripts scripts` + `NEXT_PUBLIC_SYNTHETIC_DEMO=false npm run build` | **0 lint errors · 15 / 15 routes built** |
 

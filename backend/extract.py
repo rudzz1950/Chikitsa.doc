@@ -73,12 +73,32 @@ def lines(data, media):
                         page.get_pixmap(matrix=pymupdf.Matrix(1.7, 1.7)).tobytes(), page.number + 1
                     )
                     continue
-                rows = []
-                for word in sorted(words, key=lambda w: (w[1], w[0])):
-                    if not rows or abs(word[1] - rows[-1][0][1]) > 3:
-                        rows.append([])
-                    rows[-1].append(word)
-                for row in rows:
+                def _group_rows(word_list):
+                    grouped = []
+                    for word in sorted(word_list, key=lambda item: (item[1], item[0])):
+                        if not grouped or abs(word[1] - grouped[-1][0][1]) > 3:
+                            grouped.append([])
+                        grouped[-1].append(word)
+                    return grouped
+
+                # Detect 2-column pathology/biochemistry layouts with a wide horizontal gutter
+                page_w = float(page.rect.width or 600.0)
+                mid_x = page_w * 0.5
+                left_words = [w for w in words if w[2] <= mid_x - page_w * 0.04]
+                right_words = [w for w in words if w[0] >= mid_x + page_w * 0.04]
+                spanning_words = [w for w in words if w not in left_words and w not in right_words]
+                # Activate 2-column split only when both halves have substantial lines and very few span the gutter
+                is_two_col = (
+                    len(left_words) >= 6
+                    and len(right_words) >= 6
+                    and len(spanning_words) <= max(2, int(0.08 * len(words)))
+                )
+                row_groups = (
+                    _group_rows(spanning_words) + _group_rows(left_words) + _group_rows(right_words)
+                    if is_two_col
+                    else _group_rows(words)
+                )
+                for row in row_groups:
                     row.sort(key=lambda w: w[0])
                     yield (
                         page.number + 1,

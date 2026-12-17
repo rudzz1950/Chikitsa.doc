@@ -37,6 +37,7 @@ class HybridMedicalRAG:
         self,
         embedder: Embedder | None = None,
         reranker: CrossEncoderReranker | None = None,
+        kg: Any | None = None,
     ) -> None:
         self.embedder: Embedder = embedder or HashedMedicalEmbedder()
         self.reranker: CrossEncoderReranker = reranker or ClinicalPairwiseCrossScorer()
@@ -44,6 +45,7 @@ class HybridMedicalRAG:
         self.vector_store = InMemoryVectorStore(self.embedder)
         self.bm25 = DedicatedBm25Retriever()
         self.knowledge = ClinicalKnowledgeRetriever(self.embedder)
+        self.kg = kg
 
     def index_chunks(self, chunks: list[ClinicalChunk]) -> int:
         self.vector_store.upsert_chunks(chunks)
@@ -140,7 +142,28 @@ class HybridMedicalRAG:
 
         dense_hits = self.vector_store.search(pq.expanded_query, flt, top_k=cand_k)
         bm25_hits = self.bm25.search(pq.expanded_query, flt, top_k=cand_k)
-        fused = reciprocal_rank_fusion(dense_hits, bm25_hits, k=60)
+        graph_source_ranks: dict[str, int] | None = None
+        graph_chunks_by_source: dict[str, ClinicalChunk] | None = None
+        if self.kg is not None and flt.patient_id in flt.authorized_patient_ids:
+            ppr_hits = self.kg.personalized_pagerank_retrieve(
+                flt.patient_id, pq.expanded_query, top_k=cand_k
+            )
+            if ppr_hits:
+                graph_source_ranks = {
+                    (h.fhir_ref or h.node_id): idx + 1 for idx, h in enumerate(ppr_hits)
+                }
+                graph_chunks_by_source = {
+                    ch.source_id: ch
+                    for ch in self.vector_store._chunks.values()
+                    if ch.patient_id == flt.patient_id and ch.source_id in graph_source_ranks
+                }
+        fused = reciprocal_rank_fusion(
+            dense_hits,
+            bm25_hits,
+            graph_source_ranks=graph_source_ranks,
+            graph_chunks_by_source=graph_chunks_by_source,
+            k=60,
+        )
 
         if mode == "hybrid_rrf":
             return fused[:top_k]

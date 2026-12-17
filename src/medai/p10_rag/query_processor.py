@@ -37,6 +37,22 @@ CLINICAL_SYNONYMS: dict[str, list[str]] = {
     "pan-d": ["pantoprazole", "domperidone"],
     "taken": ["used", "consumption", "use confirmed", "use unconfirmed"],
     "used": ["taken", "consumption", "use unconfirmed", "receipt"],
+    "t2dm": ["type 2 diabetes mellitus", "diabetes", "hba1c", "glucose", "metformin"],
+    "htn": ["hypertension", "blood pressure", "antihypertensive"],
+    "ckd": ["chronic kidney disease", "creatinine", "egfr", "renal"],
+    "acei": ["ace inhibitor", "enalapril", "ramipril", "lisinopril"],
+    "arb": ["angiotensin receptor blocker", "telmisartan", "losartan", "olmesartan"],
+    "gerd": ["acid reflux", "gastroesophageal reflux", "pantoprazole", "omeprazole"],
+    "sob": ["shortness of breath", "dyspnea", "breathlessness"],
+    "mi": ["myocardial infarction", "heart attack", "coronary"],
+    "afib": ["atrial fibrillation", "anticoagulant", "apixaban", "warfarin"],
+    "chf": ["congestive heart failure", "heart failure"],
+    "aki": ["acute kidney injury", "creatinine", "egfr"],
+    "lft": ["liver function", "alt", "ast", "sgpt", "sgot", "bilirubin"],
+    "kft": ["kidney function", "creatinine", "urea", "bun", "egfr", "potassium"],
+    "cbc": ["hemoglobin", "wbc", "platelet", "complete blood count"],
+    "fbs": ["fasting blood glucose", "fasting glucose", "sugar"],
+    "ppbs": ["postprandial glucose", "blood glucose"],
 }
 
 
