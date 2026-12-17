@@ -6,9 +6,9 @@
 [![Next.js 15](https://img.shields.io/badge/Next.js-15-black.svg)](frontend/package.json)
 [![PostgreSQL 16 + pgvector](https://img.shields.io/badge/PostgreSQL-16_%2B_pgvector-336791.svg)](backend/migrations)
 
-**Chikitsa.doc** is a patient-owned longitudinal medical memory and assistive clinical decision-support platform designed for real-world Indian healthcare fragmentation — scanned prescriptions, multilingual lab PDFs, multi-member households sharing a single phone number, multi-ingredient Indian brand/FDC medicines, unconfirmed pharmacy receipts, wearable traces with missing gaps, and strict row-level privacy isolation.
+**Longitudinal patient memory, FHIR R4/ABDM ingestion, Hybrid Medical RAG and clinical AI with FastAPI, PostgreSQL/pgvector, LangGraph and Next.js.**
 
-Built on **HL7 FHIR R4 / ABDM 6.5.0**, **PostgreSQL 16 + `pgvector` + `FORCE RLS`**, **FastAPI**, **Celery/Redis**, **Next.js 15 Mobile-First PWA**, **LangGraph**, **ONNX Neural Hybrid RAG**, and **self-hosted quantized LLMs (`llama.cpp` Vulkan/CUDA or Ollama)**.
+Chikitsa.doc is designed for real-world Indian healthcare fragmentation — scanned prescriptions, multilingual lab PDFs, multi-member households sharing a single phone number, multi-ingredient Indian brand/FDC medicines, unconfirmed pharmacy receipts, wearable traces with missing gaps, and strict row-level privacy isolation (`FORCE RLS`).
 
 > **Synthetic Use Only:** This repository contains code only (no patient data, datasets, or model weights). Real patient data (PHI) and clinical use remain disabled (`ready_for_real_phi = false`) until formal DPDP/HIPAA privacy, clinical safety, terminology licensing, and external penetration-test sign-offs are completed.
 

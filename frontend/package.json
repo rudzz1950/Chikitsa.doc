@@ -1,6 +1,7 @@
 {
   "name": "medai-frontend",
   "version": "0.1.0",
+  "description": "Longitudinal patient memory, FHIR R4/ABDM ingestion, Hybrid Medical RAG and clinical AI with FastAPI, PostgreSQL/pgvector, LangGraph and Next.js.",
   "license": "Apache-2.0",
   "private": true,
   "scripts": {

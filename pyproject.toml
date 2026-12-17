@@ -1,7 +1,7 @@
 [project]
 name = "medai-platform"
 version = "0.1.0"
-description = "Patient Contextual Memory & Clinical AI Platform (Modules U1-U6)"
+description = "Longitudinal patient memory, FHIR R4/ABDM ingestion, Hybrid Medical RAG and clinical AI with FastAPI, PostgreSQL/pgvector, LangGraph and Next.js."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Anirudh Bharadwaj" }]
